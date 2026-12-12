@@ -1,1 +1,53 @@
 """Creative intelligence: frame extraction and VLM creative descriptions."""
+
+from mizan.creative.describe import (
+    PROMPT_VERSION,
+    cache_path_for,
+    describe_asset,
+    detect_prompt_injection,
+    detect_text_language,
+    get_creative_cache_dir,
+    get_video_segments_enriched,
+    inspect_ab_test_isolation,
+    inspect_creative,
+    language_check,
+    load_cached_description,
+    precompute_all_creatives,
+    wrap_untrusted_text,
+)
+from mizan.creative.frames import (
+    build_contact_sheets,
+    discover_unique_media,
+    extract_video_frames,
+    get_frames_cache_dir,
+    parse_media_paths,
+    prepare_asset_visuals,
+    resize_image,
+    sha256_file,
+    window_frames,
+)
+
+__all__ = [
+    "PROMPT_VERSION",
+    "build_contact_sheets",
+    "cache_path_for",
+    "describe_asset",
+    "detect_prompt_injection",
+    "detect_text_language",
+    "discover_unique_media",
+    "extract_video_frames",
+    "get_creative_cache_dir",
+    "get_frames_cache_dir",
+    "get_video_segments_enriched",
+    "inspect_ab_test_isolation",
+    "inspect_creative",
+    "language_check",
+    "load_cached_description",
+    "parse_media_paths",
+    "precompute_all_creatives",
+    "prepare_asset_visuals",
+    "resize_image",
+    "sha256_file",
+    "window_frames",
+    "wrap_untrusted_text",
+]
