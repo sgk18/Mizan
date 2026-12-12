@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -151,7 +153,7 @@ def detect_prompt_injection(text: str | None) -> list[str]:
 
 def wrap_untrusted_text(label: str, text: str | None) -> str:
     """Wrap untrusted ad/media text so downstream models treat it strictly as data."""
-    safe = (text or "").replace("</untrusted_data>", "<\\/untrusted_data>")
+    safe = re.sub(r"(?i)</untrusted_data", "&lt;/untrusted_data", text or "")
     return f'<untrusted_data label="{label}">\n{safe}\n</untrusted_data>'
 
 
@@ -175,7 +177,17 @@ def _resolve_media_full_path(media_path: str | Path, dataset_dir: str | Path | N
 
 def _apply_injection_checks(desc: CreativeDescription) -> CreativeDescription:
     """Ensure deterministic injection scanner flags any instruction patterns in extracted fields."""
-    texts = [desc.opening_shot, *desc.claims_made, *(t.exact_text for t in desc.on_screen_text)]
+    texts = [
+        desc.opening_shot,
+        *desc.claims_made,
+        *(t.exact_text for t in desc.on_screen_text),
+        *(
+            val
+            for sc in desc.scenes
+            for val in (sc.what_is_shown, sc.people, sc.product_visibility, sc.setting)
+            if val
+        ),
+    ]
     hits: list[str] = []
     for txt in texts:
         for h in detect_prompt_injection(txt):
@@ -309,17 +321,18 @@ def describe_asset(
     except (ValidationError, ValueError) as exc:
         if not allow_degraded:
             raise
-        desc = CreativeDescription(
+        # Do not cache degraded fallback placeholders so subsequent calls can retry.
+        return CreativeDescription(
             asset_sha256=digest,
             media_path=rel_path,
             media_type="video" if is_video_path(full_path) else "image",
             opening_shot=f"Degraded description due to validation failure: {exc}",
             prompt_version=PROMPT_VERSION,
-        )
+        ), False
 
-    tmp_path = cpath.with_suffix(".json.tmp")
+    tmp_path = cpath.with_name(f"{cpath.name}.{uuid4().hex}.tmp")
     tmp_path.write_text(desc.model_dump_json(indent=2), encoding="utf-8")
-    tmp_path.replace(cpath)
+    os.replace(tmp_path, cpath)
     return desc, False
 
 
@@ -473,37 +486,39 @@ def _format_cached_observations(
     cta = ad_row.get("cta")
     lines.append(f'Ad {ad_row["ad_id"]} ({ad_row["brand"]}, {ad_row["ad_source"]})')
     if ad_copy:
-        lines.append(f'Exact ad_copy: "{ad_copy}"')
+        lines.append("Exact ad_copy:\n" + wrap_untrusted_text("ad_copy", ad_copy))
     if cta:
-        lines.append(f'Exact CTA: "{cta}"')
+        lines.append("Exact CTA:\n" + wrap_untrusted_text("cta", cta))
     if not descriptions:
         lines.append("Media: none (text-only ad).")
+        if question:
+            lines.append("Question focus:\n" + wrap_untrusted_text("question", question))
         return "\n".join(lines)
 
     for idx, desc in enumerate(descriptions):
         prefix = f"[Slide {idx + 1}] " if len(descriptions) > 1 else ""
-        lines.append(f"{prefix}Opening shot: {desc.opening_shot}")
+        lines.append(f"{prefix}Opening shot:\n" + wrap_untrusted_text("opening_shot", desc.opening_shot))
         if desc.first_product_demo_ms is not None:
             lines.append(f"{prefix}First product demo: {_fmt_ms(desc.first_product_demo_ms)} ({desc.first_product_demo_ms}ms)")
         if desc.cta_visible_ms is not None:
             lines.append(f"{prefix}CTA visible: {_fmt_ms(desc.cta_visible_ms)} ({desc.cta_visible_ms}ms)")
         for sc in desc.scenes:
             ts_label = _fmt_ms_range(sc.start_ms, sc.end_ms)
-            parts = [f"{prefix}{ts_label} ({sc.start_ms}-{sc.end_ms}ms): {sc.what_is_shown}"]
+            parts = [sc.what_is_shown]
             if sc.product_visibility:
                 parts.append(f"product={sc.product_visibility}")
             if sc.people:
                 parts.append(f"people={sc.people}")
             if sc.setting:
                 parts.append(f"setting={sc.setting}")
-            lines.append(" | ".join(parts))
+            lines.append(f"{prefix}{ts_label} ({sc.start_ms}-{sc.end_ms}ms):\n" + wrap_untrusted_text("scene", " | ".join(parts)))
         for txt in desc.on_screen_text:
             ts_label = _fmt_ms_range(txt.start_ms, txt.end_ms if txt.end_ms is not None else txt.start_ms)
-            lines.append(f'{prefix}On-screen text [{ts_label}]: "{txt.exact_text}"')
+            lines.append(f"{prefix}On-screen text [{ts_label}]:\n" + wrap_untrusted_text("on_screen_text", txt.exact_text))
         if desc.claims_made:
-            lines.append(f"{prefix}Claims visible: " + "; ".join(f'"{c}"' for c in desc.claims_made))
+            lines.append(f"{prefix}Claims visible:\n" + wrap_untrusted_text("claims_made", "; ".join(desc.claims_made)))
     if question:
-        lines.append(f"Question focus: {question}")
+        lines.append("Question focus:\n" + wrap_untrusted_text("question", question))
     return "\n".join(lines)
 
 
@@ -600,8 +615,10 @@ def inspect_creative(
             model=cfg.model_vision,
             role="vision_window_inspect",
         )
-        win_hits = detect_prompt_injection(win_res.observations) + detect_prompt_injection(
-            " ".join(win_res.exact_on_screen_text)
+        win_hits = (
+            detect_prompt_injection(win_res.observations)
+            + detect_prompt_injection(" ".join(win_res.exact_on_screen_text))
+            + detect_prompt_injection(" ".join(win_res.exact_copy_quotes))
         )
         if win_res.injection_flag or win_hits:
             injection_flag = True
@@ -610,8 +627,16 @@ def inspect_creative(
             if win_hits:
                 injection_details_parts.append("Window injection match: " + "; ".join(win_hits))
 
-        window_payload = win_res.model_dump()
-        observations = win_res.observations
+        wrapped_obs = wrap_untrusted_text("window_observations", win_res.observations)
+        window_payload = {
+            "observations": wrapped_obs,
+            "exact_timestamps": win_res.exact_timestamps,
+            "exact_on_screen_text": [wrap_untrusted_text("on_screen_text", t) for t in win_res.exact_on_screen_text],
+            "exact_copy_quotes": [wrap_untrusted_text("ad_copy_quote", q) for q in win_res.exact_copy_quotes],
+            "injection_flag": bool(win_res.injection_flag or win_hits),
+            "injection_details": win_res.injection_details,
+        }
+        observations = wrapped_obs
     else:
         observations = _format_cached_observations(ad_row, descriptions, question)
 
@@ -692,9 +717,6 @@ def detect_text_language(text: str | None) -> str | None:
     best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
     if best_score >= 2:
         return best_lang
-    # Single stopword fallback when short CTA/headline is clearly ASCII English
-    if best_score == 1:
-        return best_lang
     return None
 
 
@@ -751,6 +773,8 @@ def language_check(
             "scope_language": scope_lang,
             "copy_language": copy_lang,
             "media_language": media_lang,
+            "media_language_matches": None,
+            "media_language_warning": False,
             "details": f"Scope {scope_id} has no language configured.",
         }
 
@@ -765,6 +789,7 @@ def language_check(
     media_match = _lang_matches(media_langs[0], scope_base) if len(media_langs) == 1 else (
         all(_lang_matches(m, scope_base) for m in media_langs) if media_langs else None
     )
+    media_language_warning = bool(media_lang and media_match is False)
 
     if copy_match is False:
         status = "mismatch"
@@ -774,7 +799,7 @@ def language_check(
     elif copy_match is True:
         status = "match"
         details = f"Ad copy language ({copy_lang}) matches scope language ({scope_lang})."
-        if media_lang and media_match is False:
+        if media_language_warning:
             details += f" Note: media on-screen text detected_language={media_lang}."
         elif media_lang:
             details += f" Media detected_language={media_lang}."
@@ -796,6 +821,7 @@ def language_check(
         "copy_language": copy_lang,
         "media_language": media_lang,
         "media_language_matches": media_match,
+        "media_language_warning": media_language_warning,
         "details": details,
     }
 
@@ -915,7 +941,11 @@ def inspect_ab_test_isolation(
     *,
     dataset_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect `ab_tests` isolation context (`isolates_creative`, `changed_element`, `held_fixed`)."""
+    """Inspect `ab_tests` isolation context (`isolates_creative`, `changed_element`, `held_fixed`).
+
+    When `as_of` (YYYY-MM-DD) is provided, restricts both `ab_tests.reported_on <= as_of`
+    and `delivery_report.delivery_date <= as_of`.
+    """
     ds = resolve_dataset_dir(dataset_dir)
     if as_of:
         ab_rows = query_all(
@@ -946,13 +976,25 @@ def inspect_ab_test_isolation(
 
     del_ids = sorted({r["delivery_id"] for r in ab_rows})
     placeholders = ",".join("?" for _ in del_ids)
-    del_rows = query_all(
-        "delivery_report.sqlite",
-        f"SELECT delivery_id, ad_id, scope_id, delivery_date FROM delivery_report WHERE delivery_id IN ({placeholders})",
-        tuple(del_ids),
-        dataset_dir=ds,
-    )
+    if as_of:
+        del_rows = query_all(
+            "delivery_report.sqlite",
+            f"SELECT delivery_id, ad_id, scope_id, delivery_date FROM delivery_report WHERE delivery_id IN ({placeholders}) AND delivery_date <= ?",
+            (*del_ids, as_of),
+            dataset_dir=ds,
+        )
+    else:
+        del_rows = query_all(
+            "delivery_report.sqlite",
+            f"SELECT delivery_id, ad_id, scope_id, delivery_date FROM delivery_report WHERE delivery_id IN ({placeholders})",
+            tuple(del_ids),
+            dataset_dir=ds,
+        )
     del_map = {r["delivery_id"]: r for r in del_rows}
+    if as_of:
+        ab_rows = [r for r in ab_rows if r["delivery_id"] in del_map]
+        if not ab_rows:
+            raise ValueError(f"No ab_test deliveries available on or before as_of={as_of} for comparison_id={comparison_id}")
 
     ad_ids = sorted({r["ad_id"] for r in del_rows})
     ad_ph = ",".join("?" for _ in ad_ids)

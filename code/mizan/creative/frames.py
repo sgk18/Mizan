@@ -240,7 +240,7 @@ def extract_video_frames(
     src = Path(path)
     digest = sha256 or sha256_file(src)
     base_dir = out_dir or get_frames_cache_dir()
-    frames_dir = base_dir / f"{digest[:16]}_frames"
+    frames_dir = base_dir / f"{digest[:16]}_frames_i{interval_ms}_m{max_frames}"
 
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
@@ -278,7 +278,9 @@ def build_contact_sheets(
     if not frames:
         return []
     base_dir = out_dir or get_frames_cache_dir()
-    sheets_dir = base_dir / f"{sha256[:16]}_sheets"
+    ts_sig = ",".join(str(ts) for ts, _ in frames)
+    param_tag = hashlib.sha256(f"{per_sheet}:{ts_sig}".encode("utf-8")).hexdigest()[:8]
+    sheets_dir = base_dir / f"{sha256[:16]}_sheets_p{per_sheet}_{param_tag}"
     sheets_dir.mkdir(parents=True, exist_ok=True)
 
     sheet_paths: list[Path] = []
@@ -371,7 +373,7 @@ def window_frames(
         interval_ms=interval_ms,
         max_frames=max_frames,
     )
-    win_dir = base_dir / f"{digest[:16]}_win_{start_ms}_{end_ms}"
+    win_dir = base_dir / f"{digest[:16]}_win_{start_ms}_{end_ms}_i{interval_ms}_m{max_frames}"
     _, extracted = _extract_frames_at_timestamps(
         video_path=src,
         timestamps_ms=timestamps,
