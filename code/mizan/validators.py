@@ -247,10 +247,32 @@ def _check_decision_metrics(
                 f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) has ad_source={opt.ad_source!r}; only 'campaign' options are allowed."
             )
 
-        if opt.outcome.status in ("confirmed", "pending") and entry.primary.status != opt.outcome.status:
-            errors.append(
-                f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) primary.status is {entry.primary.status!r}, expected {opt.outcome.status!r}."
+        if opt.outcome.status in ("confirmed", "pending"):
+            is_zero_cpo = (
+                objective == "cost_per_outcome"
+                and opt.outcome.status == "confirmed"
+                and opt.outcome.value == 0
             )
+            is_unresolved_net_value = (
+                objective == "net_value"
+                and opt.outcome.status == "confirmed"
+                and snapshot.request.outcome_value_usd is None
+                and entry.primary.status == "unavailable"
+                and entry.primary.value is None
+            )
+            if is_zero_cpo:
+                if entry.primary.status != "unavailable":
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) primary.status is {entry.primary.status!r}, expected 'unavailable' when outcome.value=0 under cost_per_outcome."
+                    )
+                if entry.primary.value is not None:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) reports primary.value={entry.primary.value!r} when outcome.value=0 under cost_per_outcome."
+                    )
+            elif not is_unresolved_net_value and entry.primary.status != opt.outcome.status:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) primary.status is {entry.primary.status!r}, expected {opt.outcome.status!r}."
+                )
 
         if opt.secondary.status in ("confirmed", "pending"):
             if entry.secondary.status != opt.secondary.status:

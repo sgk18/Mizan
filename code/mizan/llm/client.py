@@ -248,16 +248,20 @@ class LLMClient:
                 tool_calls_out: list[dict[str, Any]] = []
                 if getattr(msg, "tool_calls", None):
                     for tc in msg.tool_calls:
-                        tool_calls_out.append(
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": tc.function.arguments,
-                                },
-                            }
-                        )
+                        tc_dict: dict[str, Any] = {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        extra_tc = getattr(tc, "extra_content", None)
+                        if extra_tc is None and hasattr(tc, "model_dump"):
+                            extra_tc = tc.model_dump().get("extra_content")
+                        if extra_tc is not None:
+                            tc_dict["extra_content"] = extra_tc
+                        tool_calls_out.append(tc_dict)
                 usage = getattr(completion, "usage", None)
                 in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
                 out_tok = int(getattr(usage, "completion_tokens", 0) or 0)

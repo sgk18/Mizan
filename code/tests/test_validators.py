@@ -834,3 +834,53 @@ def test_validate_output_csv_embedded_newline_in_quoted_rationale(tmp_path: Path
         ])
     res = validate_output_csv(out_csv, req_path, expected_count=1)
     assert res.ok is True, res.errors
+
+
+def test_zero_outcome_cpo_and_unresolved_net_value_decision_metrics() -> None:
+    opt_zero = _make_option(outcome_val=0, outcome_status="confirmed", scope_max_usd=200.0)
+    snap_cpo = _make_snapshot(budget_usd=150.0, options=[opt_zero], scopes=[])
+
+    dm_ok = DecisionMetricEntry(
+        ad_variant_id="ad_101",
+        scope=ScopeRef(scope_id="scope_201"),
+        spend_usd=100.0,
+        qualifying_outcomes=0,
+        primary=PrimaryMetricOutput(name="cost_per_outcome", value=None, unit="USD", status="unavailable"),
+        secondary=SecondaryMetricOutput(
+            name="return_rate", value=4.0, unit="percent", status="confirmed",
+            operator="<=", limit=10.0, meets_limit=True, numerator=1, denominator=25,
+        ),
+    )
+    plan_ok = _make_plan(allocations=[], unallocated=150.0, rationale="Leave $150 unallocated.")
+    plan_ok.decision_metrics = [dm_ok]
+    res_ok = check(plan_ok, snap_cpo)
+    assert res_ok.ok is True, res_ok.errors
+
+    dm_bad = dm_ok.model_copy(
+        update={"primary": PrimaryMetricOutput(name="cost_per_outcome", value=0.0, unit="USD", status="confirmed")}
+    )
+    plan_bad = _make_plan(allocations=[], unallocated=150.0, rationale="Leave $150 unallocated.")
+    plan_bad.decision_metrics = [dm_bad]
+    res_bad = check(plan_bad, snap_cpo)
+    assert res_bad.ok is False
+
+    # net_value with missing outcome_value_usd allowing unavailable primary
+    opt_nv = _make_option(outcome_val=10, outcome_status="confirmed", scope_max_usd=200.0)
+    snap_nv = _make_snapshot(budget_usd=150.0, options=[opt_nv], scopes=[])
+    snap_nv.request.objective = "net_value"
+    snap_nv.request.outcome_value_usd = None
+    dm_nv = DecisionMetricEntry(
+        ad_variant_id="ad_101",
+        scope=ScopeRef(scope_id="scope_201"),
+        spend_usd=100.0,
+        qualifying_outcomes=10,
+        primary=PrimaryMetricOutput(name="net_value", value=None, unit="USD", status="unavailable"),
+        secondary=SecondaryMetricOutput(
+            name="return_rate", value=4.0, unit="percent", status="confirmed",
+            operator="<=", limit=10.0, meets_limit=True, numerator=1, denominator=25,
+        ),
+    )
+    plan_nv = _make_plan(allocations=[], unallocated=150.0, rationale="Leave $150 unallocated.")
+    plan_nv.decision_metrics = [dm_nv]
+    res_nv = check(plan_nv, snap_nv)
+    assert res_nv.ok is True, res_nv.errors
