@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mizan.agent.assemble import PlannerDraft
+from mizan.agent.assemble import PlannerDraft, wrap_snapshot_summary_untrusted
 from mizan.config import Settings
 from mizan.creative.describe import wrap_untrusted_text
 from mizan.data import snapshot as snapshot_mod
@@ -67,22 +67,14 @@ def build_critic_evidence_summary(
 ) -> str:
     """Build a compact grounded evidence packet for Critic review."""
     req = snapshot.request
-    snap_text = snapshot_mod.describe_snapshot(
-        req.case_id,
-        dataset_dir=dataset_dir,
-        snapshot=snapshot,
+    snap_text = wrap_snapshot_summary_untrusted(
+        snapshot_mod.describe_snapshot(
+            req.case_id,
+            dataset_dir=dataset_dir,
+            snapshot=snapshot,
+        ),
+        snapshot,
     )
-    if snapshot.brief and snapshot.brief.title:
-        snap_text = snap_text.replace(
-            f"Brief: {snapshot.brief.title}",
-            f"Brief: {wrap_untrusted_text('brief_title', snapshot.brief.title)}",
-        )
-    for opt in snapshot.options:
-        if opt.caps.limit_reason:
-            snap_text = snap_text.replace(
-                opt.caps.limit_reason,
-                wrap_untrusted_text("ad_limit_reason", opt.caps.limit_reason),
-            )
 
     packet: dict[str, Any] = {
         "request": {

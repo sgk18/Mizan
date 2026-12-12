@@ -33,9 +33,13 @@ from mizan.schemas import (  # noqa: E402
     AllocationLine,
     ComparisonEntry,
     ConstraintSpec,
+    DecisionMetricEntry,
     EvidenceRef,
     OptionStats,
+    PrimaryMetricOutput,
+    Request,
     ScopeRef,
+    SecondaryMetricOutput,
     Snapshot,
     SolverAllocationDetail,
     SolverResult,
@@ -46,11 +50,15 @@ from mizan.schemas import (  # noqa: E402
 
 def _stub_option_to_decision_metric(
     opt: OptionStats,
-    objective: str,
-    outcome_value_usd: float | None = None,
-    incentive_cost_usd: float | None = None,
-) -> dict[str, Any]:
-    """Fallback metric builder used only if Team 2 metrics.py raises NotImplementedError."""
+    request: Request,
+    spec: ConstraintSpec | None = None,
+) -> DecisionMetricEntry:
+    """Fallback metric builder matching Team 2 metrics.py signature pre-G2."""
+    objective = request.objective
+    ad_values = spec.ad_outcome_values if spec is not None else {}
+    outcome_value_usd = ad_values.get(opt.ad_id, request.outcome_value_usd)
+    incentive_cost_usd = request.incentive_cost_usd
+
     p_status = opt.outcome.status
     p_val: float | None = None
     if objective == "cost_per_outcome":
@@ -72,29 +80,41 @@ def _stub_option_to_decision_metric(
     else:
         raise ValueError(f"Unsupported objective: {objective}")
 
-    return {
-        "ad_variant_id": opt.ad_id,
-        "scope": {"scope_id": opt.scope_id},
-        "spend_usd": opt.spend_usd,
-        "qualifying_outcomes": opt.outcome.value if opt.outcome.status == "confirmed" else None,
-        "primary": {
-            "name": objective,
-            "value": p_val,
-            "unit": p_unit,
-            "status": p_status,
-        },
-        "secondary": {
-            "name": opt.secondary.metric,
-            "value": opt.secondary.value_pct,
-            "unit": "percent",
-            "status": opt.secondary.status,
-            "operator": opt.secondary.operator,
-            "limit": opt.secondary.limit_pct,
-            "meets_limit": opt.secondary.meets_limit,
-            "numerator": opt.secondary.numerator,
-            "denominator": opt.secondary.denominator,
-        },
-    }
+    return DecisionMetricEntry(
+        ad_variant_id=opt.ad_id,
+        scope=ScopeRef(scope_id=opt.scope_id),
+        spend_usd=opt.spend_usd,
+        qualifying_outcomes=opt.outcome.value if opt.outcome.status == "confirmed" else None,
+        primary=PrimaryMetricOutput(
+            name=objective,
+            value=p_val,
+            unit=p_unit,
+            status=p_status,
+        ),
+        secondary=SecondaryMetricOutput(
+            name=opt.secondary.metric,
+            value=opt.secondary.value_pct,
+            unit="percent",
+            status=opt.secondary.status,
+            operator=opt.secondary.operator,
+            limit=opt.secondary.limit_pct,
+            meets_limit=opt.secondary.meets_limit,
+            numerator=opt.secondary.numerator,
+            denominator=opt.secondary.denominator,
+        ),
+    )
+
+
+def _stub_build_decision_metrics(
+    snap: Snapshot,
+    spec: ConstraintSpec | None = None,
+) -> list[DecisionMetricEntry]:
+    """Fallback list builder matching Team 2 metrics.build_decision_metrics pre-G2."""
+    return [
+        _stub_option_to_decision_metric(opt, snap.request, spec)
+        for opt in snap.options
+        if opt.eligible
+    ]
 
 
 def _stub_solve(snap: Snapshot, spec: ConstraintSpec | None = None) -> SolverResult:
@@ -208,13 +228,22 @@ def _stub_solve(snap: Snapshot, spec: ConstraintSpec | None = None) -> SolverRes
 def _ensure_metrics_and_solver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Use Team 2 metrics/solver if implemented; fall back to local test stubs pre-G2."""
     real_metric = metrics.option_to_decision_metric
+    real_build_dm = getattr(metrics, "build_decision_metrics", None)
     real_solve = solver.solve
 
-    def _wrapped_metric(opt: OptionStats, objective: str, outcome_value_usd=None, incentive_cost_usd=None) -> dict:
+    def _wrapped_metric(opt: OptionStats, request: Request, spec: ConstraintSpec | None = None) -> DecisionMetricEntry:
         try:
-            return real_metric(opt, objective, outcome_value_usd=outcome_value_usd, incentive_cost_usd=incentive_cost_usd)
+            return real_metric(opt, request, spec)
         except NotImplementedError:
-            return _stub_option_to_decision_metric(opt, objective, outcome_value_usd, incentive_cost_usd)
+            return _stub_option_to_decision_metric(opt, request, spec)
+
+    def _wrapped_build_dm(snap: Snapshot, spec: ConstraintSpec | None = None) -> list[DecisionMetricEntry]:
+        if real_build_dm is not None:
+            try:
+                return real_build_dm(snap, spec)
+            except NotImplementedError:
+                pass
+        return _stub_build_decision_metrics(snap, spec)
 
     def _wrapped_solve(snap: Snapshot, spec: ConstraintSpec | None = None) -> SolverResult:
         try:
@@ -223,6 +252,7 @@ def _ensure_metrics_and_solver(monkeypatch: pytest.MonkeyPatch) -> None:
             return _stub_solve(snap, spec)
 
     monkeypatch.setattr(metrics, "option_to_decision_metric", _wrapped_metric)
+    monkeypatch.setattr(metrics, "build_decision_metrics", _wrapped_build_dm, raising=False)
     monkeypatch.setattr(solver, "solve", _wrapped_solve)
 
 
@@ -683,6 +713,14 @@ def test_proposed_test_cost_and_deadline_math() -> None:
     assert cleaned[0].fits_budget is None
     assert cleaned[0].fits_deadline is None
 
+    # Case 4: reporting_days=None defaults to 0 when delivery_days and test_deadline are set
+    spec_no_rep = ConstraintSpec(
+        test_pricing=TestPricingModel(arm_cost_usd=20.0, num_arms=2, delivery_days=2, reporting_days=None),
+        test_deadline="2026-06-07",  # as_of=2026-06-05 + 2 + 0 = 2026-06-07
+    )
+    feas_no_rep = compute_proposed_test_feasibility(snap, sr_65, spec_no_rep)
+    assert feas_no_rep["fits_deadline"] is True
+
 
 def test_cli_resume_and_cost_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """--resume skips valid existing rows; cost_guard aborts when 500-case projection exceeds cap."""
@@ -789,3 +827,168 @@ def test_all_12_tools_and_untrusted_wrapping(tmp_path: Path) -> None:
     assert res_empty["constraints_applied"]["included_ads"] is None
     assert res_empty["constraints_applied"]["included_scopes"] is None
     assert len(res_empty["solver_result"]["allocations"]) == 2
+
+
+def test_resume_with_cases_preserves_other_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--resume combined with --cases preserves all existing valid rows in input CSV order."""
+    sample_reqs_csv = resolve_dataset_dir() / "sample_marketing_requests.csv"
+    sample_out_csv = resolve_dataset_dir() / "sample_output.csv"
+    resume_csv = tmp_path / "resume_partial.csv"
+    with sample_out_csv.open("r", encoding="utf-8", newline="") as f:
+        sample_rows = {r["case_id"]: r for r in csv.DictReader(f)}
+
+    # Pre-populate case_01 and case_03
+    with resume_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(validators.EXPECTED_HEADER), lineterminator="\n")
+        w.writeheader()
+        w.writerow(sample_rows["case_01"])
+        w.writerow(sample_rows["case_03"])
+
+    def _llm_case02(self: LLMClient, **kwargs: Any) -> dict[str, Any]:
+        msgs = kwargs.get("messages", [])
+        if "Adversarial Critic" in (msgs[0]["content"] if msgs else ""):
+            return {"content": json.dumps({"verdict": "pass", "issues": []}), "tool_calls": [], "input_tokens": 50, "output_tokens": 10, "raw": {}}
+        if msgs and msgs[-1]["role"] == "user":
+            return {"content": "", "tool_calls": [_tc("c1", "run_allocator", {"constraints": {}})], "input_tokens": 50, "output_tokens": 10, "raw": {}}
+        parsed = json.loads(msgs[-1]["content"])
+        allocs = parsed["solver_result"]["allocations"]
+        unalloc = parsed["solver_result"]["unallocated_budget_usd"]
+        parts = [f"{a['ad_variant_id']} in {a['scope']['scope_id']} (${a['allocation_usd']:.0f})" for a in allocs]
+        dyn_draft = {
+            "constraints": {},
+            "creative_recommendations": [],
+            "comparisons": [],
+            "evidence_refs": [],
+            "rationale": f"Fund {', '.join(parts)}; ${unalloc:.2f} unallocated.",
+        }
+        return {"content": "", "tool_calls": [_tc("c2", "submit_plan", {"plan_draft": dyn_draft})], "input_tokens": 60, "output_tokens": 20, "raw": {}}
+
+    monkeypatch.setattr(cli_main, "get_settings", lambda offline=None: _make_settings(tmp_path, offline=False))
+    monkeypatch.setattr(LLMClient, "_call_openai_with_retry", _llm_case02)
+
+    rc = cli_main.main([
+        "--cases", "case_02",
+        "--input", str(sample_reqs_csv),
+        "--output", str(resume_csv),
+        "--resume",
+    ])
+    assert rc == 0
+    with resume_csv.open("r", encoding="utf-8", newline="") as f:
+        final_rows = list(csv.DictReader(f))
+    assert [r["case_id"] for r in final_rows] == ["case_01", "case_02", "case_03"]
+
+
+def test_partial_batch_flush_on_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completed rows flush to output.csv even when batch aborts on OfflineCacheMissError or CostCapExceededError."""
+    sample_reqs_csv = resolve_dataset_dir() / "sample_marketing_requests.csv"
+    out_csv = tmp_path / "partial_flush.csv"
+    draft01 = _sample_case01_draft_dict()
+
+    # Populate cache for case_01 only, leaving case_02 uncached
+    def _live_case01(self: LLMClient, **kwargs: Any) -> dict[str, Any]:
+        msgs = kwargs.get("messages", [])
+        if "Adversarial Critic" in (msgs[0]["content"] if msgs else ""):
+            return {"content": json.dumps({"verdict": "pass", "issues": []}), "tool_calls": [], "input_tokens": 50, "output_tokens": 10, "raw": {}}
+        if msgs and msgs[-1]["role"] == "user":
+            return {"content": "", "tool_calls": [_tc("c1", "run_allocator", {"constraints": draft01["constraints"]})], "input_tokens": 50, "output_tokens": 10, "raw": {}}
+        return {"content": "", "tool_calls": [_tc("c2", "submit_plan", {"plan_draft": draft01})], "input_tokens": 60, "output_tokens": 20, "raw": {}}
+
+    monkeypatch.setattr(cli_main, "get_settings", lambda offline=None: _make_settings(tmp_path, offline=bool(offline)))
+    monkeypatch.setattr(LLMClient, "_call_openai_with_retry", _live_case01)
+    assert cli_main.main(["--cases", "case_01", "--input", str(sample_reqs_csv), "--output", str(tmp_path / "seed.csv")]) == 0
+
+    # Now run --offline --workers 1 across case_01,case_02: case_01 completes from cache, case_02 hits OfflineCacheMissError
+    rc = cli_main.main([
+        "--cases", "case_01,case_02",
+        "--input", str(sample_reqs_csv),
+        "--output", str(out_csv),
+        "--workers", "1",
+        "--offline",
+    ])
+    assert rc == 2
+    assert out_csv.exists()
+    with out_csv.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["case_id"] for r in rows] == ["case_01"]
+
+
+def test_offline_cache_miss_propagates_from_inspect_creative(tmp_path: Path) -> None:
+    """ToolRuntime.execute must re-raise OfflineCacheMissError instead of swallowing it."""
+    settings = _make_settings(tmp_path, offline=True)
+    snap = snapshot_mod.build("case_01", requests_csv=resolve_dataset_dir() / "sample_marketing_requests.csv")
+    trace = Trace(case_id="case_01", started_at="2026-06-05T00:00:00Z")
+    rt = ToolRuntime(snap, trace, client=LLMClient(settings), settings=settings)
+
+    with pytest.raises(OfflineCacheMissError):
+        rt.execute("inspect_creative", {"ad_id": "ad_13", "question": "Opening shot?"})
+
+
+def test_submit_plan_preserves_prior_constraints_on_empty_dict(tmp_path: Path) -> None:
+    """submit_plan passing constraints={} preserves non-default constraints from prior run_allocator."""
+    settings = _make_settings(tmp_path)
+    snap = snapshot_mod.build("case_01", requests_csv=resolve_dataset_dir() / "sample_marketing_requests.csv")
+    trace = Trace(case_id="case_01", started_at="2026-06-05T00:00:00Z")
+    rt = ToolRuntime(snap, trace, client=LLMClient(settings), settings=settings)
+
+    alloc_res = rt.execute("run_allocator", {"constraints": {"excluded_scopes": ["scope_110"]}})
+    assert [(a["ad_variant_id"], a["scope"]["scope_id"]) for a in alloc_res["solver_result"]["allocations"]] == [("ad_13", "scope_29")]
+
+    draft_empty_constraints = {
+        "constraints": {},
+        "creative_recommendations": [],
+        "comparisons": [],
+        "evidence_refs": [{"source_id": "scope_29", "detail": "Seattle scope_29 cap is $110."}],
+        "rationale": "Allocate $110 to ad_13 in scope_29; $70.00 unallocated because scope_110 is excluded.",
+    }
+    sub_res = rt.execute("submit_plan", {"plan_draft": draft_empty_constraints})
+    assert sub_res["accepted"] is True
+    assert rt.submitted_plan is not None
+    assert [(a.ad_variant_id, a.scope.scope_id, a.allocation_usd) for a in rt.submitted_plan.allocations] == [
+        ("ad_13", "scope_29", 110.0)
+    ]
+
+
+def test_critic_revision_exhaustion_retains_prior_validated_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If Planner exhausts revision turns without resubmitting, retain valid prior candidate_plan instead of degrading."""
+    settings = _make_settings(tmp_path)
+    snap = snapshot_mod.build("case_01", requests_csv=resolve_dataset_dir() / "sample_marketing_requests.csv")
+    draft = _sample_case01_draft_dict()
+
+    responses = [
+        {"content": "", "tool_calls": [_tc("c1", "run_allocator", {"constraints": draft["constraints"]})], "input_tokens": 100, "output_tokens": 20, "raw": {}},
+        {"content": "", "tool_calls": [_tc("c2", "submit_plan", {"plan_draft": draft})], "input_tokens": 120, "output_tokens": 30, "raw": {}},
+        {"content": json.dumps({"verdict": "revise", "issues": ["Minor phrasing tweak"]}), "tool_calls": [], "input_tokens": 100, "output_tokens": 15, "raw": {}},
+        # 4 revision turns without calling submit_plan
+        {"content": "Let me think about that.", "tool_calls": [], "input_tokens": 80, "output_tokens": 10, "raw": {}},
+        {"content": "Still drafting.", "tool_calls": [], "input_tokens": 80, "output_tokens": 10, "raw": {}},
+        {"content": "Almost done.", "tool_calls": [], "input_tokens": 80, "output_tokens": 10, "raw": {}},
+        {"content": "Unable to submit.", "tool_calls": [], "input_tokens": 80, "output_tokens": 10, "raw": {}},
+    ]
+    idx = {"i": 0}
+    monkeypatch.setattr(LLMClient, "_call_openai_with_retry", lambda self, **kw: responses[idx.__setitem__("i", idx["i"] + 1) or (idx["i"] - 1)])
+
+    res = run_case("case_01", snapshot=snap, settings=settings)
+    assert res.plan.degraded is False
+    assert res.trace.degraded is False
+    assert res.validation.ok is True
+    assert any(s.get("role") == "critic_revision_fallback" and s.get("retained_prior_validated_plan") for s in res.trace.steps)
+
+
+def test_query_performance_excludes_ineligible_in_non_option_groups(tmp_path: Path) -> None:
+    """Non-option group_by pools only eligible options so ineligible scopes don't skew metrics."""
+    settings = _make_settings(tmp_path)
+    # case_02 has ineligible scopes alongside eligible scopes
+    snap = snapshot_mod.build("case_02", requests_csv=resolve_dataset_dir() / "sample_marketing_requests.csv")
+    trace = Trace(case_id="case_02", started_at="2026-01-17T00:00:00Z")
+    rt = ToolRuntime(snap, trace, client=LLMClient(settings), settings=settings)
+
+    res = rt.execute("query_performance", {"group_by": "ad"})
+    for row in res["rows"]:
+        assert all(opt_info["eligible"] is True for opt_info in row["eligible_options"])
+

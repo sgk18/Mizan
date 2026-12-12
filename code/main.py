@@ -130,20 +130,21 @@ def load_valid_existing_rows(output_path: Path) -> dict[str, OutputRow]:
     return valid
 
 
-def _select_requests(args: argparse.Namespace, dataset_dir: Path) -> tuple[list[Request], Path]:
+def _select_requests(args: argparse.Namespace, dataset_dir: Path) -> tuple[list[Request], list[Request], Path]:
     input_path = Path(args.input) if args.input else (dataset_dir / "marketing_requests.csv")
-    requests = db.load_requests(csv_path=input_path, dataset_dir=dataset_dir)
+    all_requests = db.load_requests(csv_path=input_path, dataset_dir=dataset_dir)
+    requests = list(all_requests)
     if args.cases:
         wanted = [c.strip() for c in args.cases.split(",") if c.strip()]
         wanted_set = set(wanted)
-        by_id = {r.case_id: r for r in requests}
+        by_id = {r.case_id: r for r in all_requests}
         missing = [c for c in wanted if c not in by_id]
         if missing:
             raise KeyError(f"Requested case_id(s) not found in {input_path}: {missing}")
-        requests = [r for r in requests if r.case_id in wanted_set]
+        requests = [r for r in all_requests if r.case_id in wanted_set]
     if args.limit is not None:
         requests = requests[: max(0, int(args.limit))]
-    return requests, input_path
+    return requests, all_requests, input_path
 
 
 async def _run_batch(
@@ -156,10 +157,11 @@ async def _run_batch(
     input_path: Path,
     workers: int,
     batch_started_iso: str,
+    results_out: dict[str, OutputRow] | None = None,
 ) -> dict[str, OutputRow]:
     sem = asyncio.Semaphore(max(1, workers))
     client = LLMClient(settings)
-    results_map: dict[str, OutputRow] = {}
+    results_map = results_out if results_out is not None else {}
     completed = 0
 
     async def _worker(req: Request) -> tuple[Request, CaseRunResult]:
@@ -197,12 +199,12 @@ async def _run_batch(
                 since_iso=batch_started_iso,
                 cost_cap_usd=settings.cost_cap_usd,
             )
-    except Exception:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    finally:
+        pending_tasks = [t for t in tasks if not t.done()]
+        for t in pending_tasks:
+            t.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     return results_map
 
@@ -225,10 +227,11 @@ def main(argv: list[str] | None = None) -> int:
     dataset_dir = resolve_dataset_dir()
     output_path = Path(args.output) if args.output else (REPO_ROOT / "output.csv")
 
-    requests, input_path = _select_requests(args, dataset_dir)
+    requests, all_requests, input_path = _select_requests(args, dataset_dir)
     if not requests:
         print("No matching requests to process.")
-        write_output_csv([], output_path)
+        if not (args.resume and output_path.exists()):
+            write_output_csv([], output_path)
         return 0
 
     existing_valid: dict[str, OutputRow] = {}
@@ -237,14 +240,29 @@ def main(argv: list[str] | None = None) -> int:
 
     pending = [r for r in requests if r.case_id not in existing_valid]
     if existing_valid:
-        print(f"Resuming: {len(existing_valid)} valid row(s) skipped, {len(pending)} pending.", flush=True)
+        print(f"Resuming: {len(existing_valid)} valid row(s) preserved, {len(pending)} pending.", flush=True)
 
     batch_started_iso = datetime.now(timezone.utc).isoformat()
     new_rows: dict[str, OutputRow] = {}
     exit_code = 0
+
+    def _collect_merged_rows() -> list[OutputRow]:
+        ordered_source = all_requests if existing_valid else requests
+        merged: list[OutputRow] = []
+        seen_ids: set[str] = set()
+        for req in ordered_source:
+            row = new_rows.get(req.case_id) or existing_valid.get(req.case_id)
+            if row is not None:
+                merged.append(row)
+                seen_ids.add(req.case_id)
+        for cid, row in existing_valid.items():
+            if cid not in seen_ids:
+                merged.append(row)
+        return merged
+
     try:
         if pending:
-            new_rows = asyncio.run(
+            asyncio.run(
                 _run_batch(
                     pending_requests=pending,
                     total_selected=len(requests),
@@ -254,26 +272,22 @@ def main(argv: list[str] | None = None) -> int:
                     input_path=input_path,
                     workers=args.workers,
                     batch_started_iso=batch_started_iso,
+                    results_out=new_rows,
                 )
             )
     except (CostCapExceededError, OfflineCacheMissError) as exc:
         print(f"ABORT: {exc}", file=sys.stderr, flush=True)
         exit_code = 2
-
-    merged_rows: list[OutputRow] = []
-    for req in requests:
-        row = new_rows.get(req.case_id) or existing_valid.get(req.case_id)
-        if row is not None:
-            merged_rows.append(row)
-
-    if merged_rows or exit_code == 0:
-        write_output_csv(merged_rows, output_path)
+    finally:
+        merged_rows = _collect_merged_rows()
+        if merged_rows or exit_code == 0:
+            write_output_csv(merged_rows, output_path)
 
     if exit_code == 0:
-        is_subset = args.limit is not None or args.cases is not None
+        covers_all = len(merged_rows) == len(all_requests) and args.limit is None and args.cases is None
         val_res = validators.validate_output_csv(
             output_path,
-            requests_csv_path=None if is_subset else input_path,
+            requests_csv_path=input_path if covers_all else None,
             expected_count=len(merged_rows),
         )
         total_cost, total_in, total_out = compute_usage_cost_usd(

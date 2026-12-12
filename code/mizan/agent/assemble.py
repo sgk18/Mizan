@@ -13,6 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from mizan import metrics, solver, validators
+from mizan.creative.describe import wrap_untrusted_text
 from mizan.schemas import (
     ABComparisonRecord,
     ComparisonEntry,
@@ -41,6 +42,32 @@ class PlannerDraft(BaseModel):
     rationale: str
 
 
+def wrap_snapshot_summary_untrusted(raw: str, snapshot: Snapshot) -> str:
+    """Wrap untrusted DB text fields inside describe_snapshot output."""
+    if snapshot.brief and snapshot.brief.title:
+        title = snapshot.brief.title
+        raw = raw.replace(
+            f"Brief: {title}",
+            f"Brief: {wrap_untrusted_text('brief_title', title)}",
+        )
+    for opt in snapshot.options:
+        if opt.caps.limit_reason:
+            raw = raw.replace(
+                opt.caps.limit_reason,
+                wrap_untrusted_text("ad_limit_reason", opt.caps.limit_reason),
+            )
+    seen_peer_labels: set[tuple[str, str]] = set()
+    for p in snapshot.peer_options:
+        pair = (p.ad_id, p.brand)
+        if p.brand and pair not in seen_peer_labels:
+            seen_peer_labels.add(pair)
+            raw = raw.replace(
+                f"{p.ad_id} ({p.brand})",
+                f"{p.ad_id} ({wrap_untrusted_text('peer_brand', p.brand)})",
+            )
+    return raw
+
+
 def _clean_number(val: float) -> int | float:
     rounded = round(float(val), 2)
     if abs(rounded - round(rounded)) < 1e-9:
@@ -59,20 +86,15 @@ def build_decision_metrics(
     snapshot: Snapshot,
     spec: ConstraintSpec | None = None,
 ) -> list[DecisionMetricEntry]:
-    """Build deterministic decision_metrics entries for all eligible campaign options."""
-    req = snapshot.request
-    ad_values = spec.ad_outcome_values if spec is not None else {}
+    """Build deterministic decision_metrics entries via Team 2 mizan.metrics."""
+    if hasattr(metrics, "build_decision_metrics"):
+        built = metrics.build_decision_metrics(snapshot, spec)
+        return [DecisionMetricEntry.model_validate(item) for item in built]
     entries: list[DecisionMetricEntry] = []
     for opt in snapshot.options:
         if not opt.eligible:
             continue
-        ov = ad_values.get(opt.ad_id, req.outcome_value_usd)
-        raw_entry = metrics.option_to_decision_metric(
-            opt,
-            req.objective,
-            outcome_value_usd=ov,
-            incentive_cost_usd=req.incentive_cost_usd,
-        )
+        raw_entry = metrics.option_to_decision_metric(opt, snapshot.request, spec)
         entries.append(DecisionMetricEntry.model_validate(raw_entry))
     return entries
 
@@ -130,12 +152,12 @@ def compute_proposed_test_feasibility(
         spec.test_deadline
         and tp is not None
         and tp.delivery_days is not None
-        and tp.reporting_days is not None
     ):
         try:
             as_of_dt = date.fromisoformat(snapshot.request.as_of.strip())
             deadline_dt = date.fromisoformat(spec.test_deadline.strip())
-            total_days = int(tp.delivery_days) + int(tp.reporting_days)
+            reporting_days = int(tp.reporting_days) if tp.reporting_days is not None else 0
+            total_days = int(tp.delivery_days) + reporting_days
             result_dt = as_of_dt + timedelta(days=total_days)
             fits_deadline = result_dt <= deadline_dt
         except ValueError:

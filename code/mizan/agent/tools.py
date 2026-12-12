@@ -10,11 +10,15 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from mizan import creative, solver, validators
-from mizan.agent.assemble import PlannerDraft, assemble_plan
+from mizan.agent.assemble import (
+    PlannerDraft,
+    assemble_plan,
+    wrap_snapshot_summary_untrusted,
+)
 from mizan.config import Settings, get_settings
 from mizan.creative.describe import wrap_untrusted_text
 from mizan.data import snapshot as snapshot_mod
-from mizan.llm.client import LLMClient
+from mizan.llm.client import LLMClient, OfflineCacheMissError, TokenCapExceededError
 from mizan.schemas import (
     ConstraintSpec,
     OptionStats,
@@ -321,6 +325,8 @@ class ToolRuntime:
             }
         try:
             return fn(args)
+        except (OfflineCacheMissError, TokenCapExceededError, NotImplementedError):
+            raise
         except Exception as exc:
             return {"error": f"Tool {name!r} failed: {exc}"}
 
@@ -364,20 +370,7 @@ class ToolRuntime:
             dataset_dir=self.dataset_dir,
             snapshot=self.snapshot,
         )
-        # Wrap untrusted DB text fields (brief title, ad limit reasons) cleanly.
-        if self.snapshot.brief and self.snapshot.brief.title:
-            title = self.snapshot.brief.title
-            raw = raw.replace(
-                f"Brief: {title}",
-                f"Brief: {wrap_untrusted_text('brief_title', title)}",
-            )
-        for opt in self.snapshot.options:
-            if opt.caps.limit_reason:
-                raw = raw.replace(
-                    opt.caps.limit_reason,
-                    wrap_untrusted_text("ad_limit_reason", opt.caps.limit_reason),
-                )
-        return {"summary": raw}
+        return {"summary": wrap_snapshot_summary_untrusted(raw, self.snapshot)}
 
     def _query_performance(self, args: dict[str, Any]) -> dict[str, Any]:
         group_by = str(args.get("group_by") or "option")
@@ -409,7 +402,19 @@ class ToolRuntime:
         req = self.snapshot.request
         rows: list[dict[str, Any]] = []
         for key in sorted(grouped):
-            opts = grouped[key]
+            all_opts = grouped[key]
+            if group_by == "option":
+                opts = all_opts
+                excluded_inelig: list[dict[str, str]] = []
+            else:
+                opts = [o for o in all_opts if o.eligible]
+                excluded_inelig = [
+                    {"ad_id": o.ad_id, "scope_id": o.scope_id}
+                    for o in all_opts
+                    if not o.eligible
+                ]
+                if not opts:
+                    continue
             spend = round(sum(o.spend_usd for o in opts), 2)
             impr = sum(o.impressions for o in opts)
             clicks = sum(o.clicks for o in opts)
@@ -471,6 +476,8 @@ class ToolRuntime:
                 "pending_delivery_ids": pending_ids,
                 "source_ids": source_ids,
             }
+            if excluded_inelig:
+                entry["ineligible_options_excluded"] = excluded_inelig
             if group_by == "option":
                 o0 = opts[0]
                 entry["caps"] = {
@@ -660,7 +667,11 @@ class ToolRuntime:
             "observations": res["observations"],
             "window_inspection": res["window_inspection"],
             "injection_flag": res["injection_flag"],
-            "injection_details": res["injection_details"],
+            "injection_details": (
+                wrap_untrusted_text("injection_details", res["injection_details"])
+                if res.get("injection_details")
+                else None
+            ),
         }
         self.trace.creative_observations[obs_key] = safe_obs
         return safe_obs
@@ -733,7 +744,11 @@ class ToolRuntime:
                     "ad_id": p.ad_id,
                     "scope_id": p.scope_id,
                     "brand": wrap_untrusted_text("peer_brand", p.brand),
-                    "region": sc.region or sc.country if sc else None,
+                    "region": (
+                        wrap_untrusted_text("peer_region", sc.region)
+                        if sc and sc.region
+                        else (wrap_untrusted_text("peer_country", sc.country) if sc else None)
+                    ),
                     "channel": sc.channel if sc else None,
                     "audience": wrap_untrusted_text("peer_audience", sc.audience) if sc else None,
                     "spend_usd": p.spend_usd,
@@ -750,7 +765,7 @@ class ToolRuntime:
                     "secondary_window_days": p.secondary.window_days,
                     "secondary_status": p.secondary.status,
                     "comparable": len(reasons) == 0,
-                    "incomparability_reasons": reasons,
+                    "incomparability_reasons": _wrap_list("incomparability_reason", reasons),
                     "source_ids": p.source_ids,
                     "fundable": False,
                 }
@@ -792,12 +807,23 @@ class ToolRuntime:
             return None, "plan_draft must be a JSON object."
 
         payload = dict(raw_draft)
-        if "constraints" not in payload and self.last_spec is not None:
-            payload["constraints"] = self.last_spec.model_dump()
-        elif isinstance(payload.get("constraints"), dict):
-            payload["constraints"] = self._normalize_constraints_dict(payload["constraints"])
-
+        default_spec = ConstraintSpec()
         try:
+            if "constraints" not in payload:
+                if self.last_spec is not None:
+                    payload["constraints"] = self.last_spec.model_dump()
+            elif isinstance(payload.get("constraints"), dict):
+                normalized = self._normalize_constraints_dict(payload["constraints"])
+                candidate_spec = ConstraintSpec.model_validate(normalized)
+                if (
+                    self.last_spec is not None
+                    and candidate_spec == default_spec
+                    and self.last_spec != default_spec
+                ):
+                    payload["constraints"] = self.last_spec.model_dump()
+                else:
+                    payload["constraints"] = normalized
+
             draft = PlannerDraft.model_validate(payload)
         except ValidationError as exc:
             return None, f"PlannerDraft validation error: {exc}"

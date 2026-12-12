@@ -140,11 +140,20 @@ def _run_planner_turns(
             "content": resp.content or "",
         }
         raw_choices = (resp.raw or {}).get("choices") or []
-        raw_tool_calls = (
-            raw_choices[0].get("message", {}).get("tool_calls")
+        raw_msg = (
+            raw_choices[0].get("message", {})
             if raw_choices and isinstance(raw_choices[0], dict)
-            else None
+            else {}
         )
+        if not isinstance(raw_msg, dict):
+            raw_msg = {}
+
+        if raw_msg.get("extra_content") is not None:
+            assistant_msg["extra_content"] = raw_msg["extra_content"]
+        if raw_msg.get("reasoning_content") is not None:
+            assistant_msg["reasoning_content"] = raw_msg["reasoning_content"]
+
+        raw_tool_calls = raw_msg.get("tool_calls")
         if raw_tool_calls:
             assistant_msg["tool_calls"] = raw_tool_calls
         elif resp.tool_calls:
@@ -342,6 +351,18 @@ def run_case(
                 role_name=f"planner_rev_{critic_round}",
             )
             if revised is None:
+                prior_val = validators.check(candidate_plan, snap, strict_rationale_ids=False)
+                if prior_val.ok:
+                    trace.steps.append(
+                        {
+                            "turn": critic_round,
+                            "role": "critic_revision_fallback",
+                            "retained_prior_validated_plan": True,
+                            "issues": verdict.issues,
+                        }
+                    )
+                    final_plan = candidate_plan
+                    break
                 reason = f"Planner failed to resubmit after critic round {critic_round}: {'; '.join(verdict.issues)}"
                 final_plan = build_degraded_plan(
                     snap,
