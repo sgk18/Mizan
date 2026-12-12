@@ -170,6 +170,8 @@ def test_metrics_helpers_and_zero_outcome_cpo() -> None:
         "Contribution is $9.20 per qualifying order, after merchandise and fulfillment costs."
     )
     assert extract_contribution_from_limit_reason(reason) == 9.20
+    assert extract_contribution_from_limit_reason("Approved at $12.50 per order.") == 12.50
+    assert extract_contribution_from_limit_reason("Signed terms: Contribution is $14.00 net.") == 14.00
 
     # Confirmed outcome.value == 0 under cost_per_outcome -> primary.status == "unavailable"
     req = _make_request(objective="cost_per_outcome")
@@ -257,29 +259,67 @@ def test_scored_500_zero_hard_constraint_violations() -> None:
     scored_reqs = db.load_requests(dataset_dir / "marketing_requests.csv")
     assert len(scored_reqs) == 500
 
+    cpo_zero_unavail_cases = 0
+    nv_missing_val_cases = 0
+    full_dm_val_ok = 0
+
     for req in scored_reqs:
         snap = snapshot.build(req.case_id, requests_csv=dataset_dir / "marketing_requests.csv")
         res = solve(snap)
+        dms = build_decision_metrics(snap)
 
         # Unallocated budget invariant
         total_alloc = sum(a.allocation_usd for a in res.allocations)
         assert abs(res.unallocated_budget_usd - round(req.budget_usd - total_alloc, 2)) <= 1e-6
         assert len(res.details) == len(res.allocations)
+        assert len(dms) == sum(1 for o in snap.options if o.ad_source == "campaign" and o.eligible)
 
-        plan = Plan(
+        unavail_confirmed = [
+            dm
+            for dm, opt in zip(
+                dms,
+                sorted(
+                    (o for o in snap.options if o.ad_source == "campaign" and o.eligible),
+                    key=lambda o: (o.ad_id, o.scope_id),
+                ),
+            )
+            if opt.outcome.status == "confirmed" and dm.primary.status == "unavailable"
+        ]
+        if unavail_confirmed:
+            if req.objective == "cost_per_outcome":
+                cpo_zero_unavail_cases += 1
+            elif req.objective == "net_value":
+                nv_missing_val_cases += 1
+
+        rationale = (
+            f"Case {req.case_id}: "
+            + (", ".join(f"{a.ad_variant_id} {a.scope.scope_id} ${a.allocation_usd:.0f}" for a in res.allocations) or "no spend")
+            + f"; unallocated ${res.unallocated_budget_usd:.2f}."
+        )
+        plan_alloc = Plan(
             case_id=req.case_id,
             allocations=res.allocations,
             unallocated_budget_usd=res.unallocated_budget_usd,
             decision_metrics=[],
             evidence_refs=[EvidenceRef(source_id=req.case_id, detail="Scored case allocation check.")],
-            rationale=(
-                f"Case {req.case_id}: "
-                + (", ".join(f"{a.ad_variant_id} {a.scope.scope_id} ${a.allocation_usd:.0f}" for a in res.allocations) or "no spend")
-                + f"; unallocated ${res.unallocated_budget_usd:.2f}."
-            ),
+            rationale=rationale,
         )
-        v = check(plan, snap)
-        assert v.ok, f"Allocation hard-constraint violation on {req.case_id}: {v.errors}"
+        v_alloc = check(plan_alloc, snap)
+        assert v_alloc.ok, f"Allocation hard-constraint violation on {req.case_id}: {v_alloc.errors}"
+
+        plan_full = plan_alloc.model_copy(update={"decision_metrics": dms})
+        v_full = check(plan_full, snap)
+        if v_full.ok:
+            full_dm_val_ok += 1
+        else:
+            # Only expected error on unpatched validators.py line 250 is primary.status=='unavailable'
+            assert all("primary.status is 'unavailable'" in err for err in v_full.errors), (
+                f"Unexpected validator error on {req.case_id}: {v_full.errors}"
+            )
+
+    assert cpo_zero_unavail_cases == 10
+    assert nv_missing_val_cases == 6
+    assert full_dm_val_ok == 484
 
 
 def test_order_invariance_shuffling_options_and_scopes() -> None:
@@ -460,3 +500,11 @@ def test_compute_sensitivity_reports_pending_wilson_and_cap_headroom() -> None:
     assert "Pending (ad_pending, scope_1)" in joined
     assert "Wilson CI" in joined
     assert "Cap headroom (ad_funded, scope_1)" in joined
+
+    # Guard when secondary.value_pct is None while numerator/denominator are set
+    opt_no_pct = opts[0].model_copy(
+        update={"secondary": opts[0].secondary.model_copy(update={"value_pct": None})}
+    )
+    snap_no_pct = Snapshot(request=req, scopes=scopes, options=[opt_no_pct, opts[1]])
+    notes_no_pct = compute_sensitivity(snap_no_pct, res)
+    assert any("9.52%" in n for n in notes_no_pct)

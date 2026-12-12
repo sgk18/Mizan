@@ -430,7 +430,13 @@ def compute_sensitivity(
 
             if is_funded and (ci_crosses or flips):
                 ci_txt = f"95% Wilson CI [{ci[0]:.2f}%, {ci[1]:.2f}%]" if ci else ""
-                flip_txt = f"1 additional event shifts rate from {opt.secondary.value_pct:.2f}% to {shifted:.2f}% (limit {op} {lim}%)."
+                cur_rate = (
+                    opt.secondary.value_pct
+                    if opt.secondary.value_pct is not None
+                    else (round(100.0 * float(num) / float(den), 2) if den > 0 else None)
+                )
+                cur_txt = f"{cur_rate:.2f}%" if cur_rate is not None else "N/A"
+                flip_txt = f"1 additional event shifts rate from {cur_txt} to {shifted:.2f}% (limit {op} {lim}%)."
                 notes.append(f"Sensitivity ({opt.ad_id}, {opt.scope_id}): {ci_txt}; {flip_txt}".strip())
 
     # 3. Binding cap headroom when budget remains unallocated

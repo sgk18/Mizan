@@ -17,9 +17,20 @@ from mizan.schemas import (
     Snapshot,
 )
 
-_CONTRIBUTION_RE = re.compile(
-    r"(?:contribution(?:\s+is)?\s*)?\$([\d,]+(?:\.\d+)?)\s+per\s+qualifying\b",
-    re.IGNORECASE,
+_CONTRIBUTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:contribution(?:\s+is)?\s*)?\$([\d,]+(?:\.\d+)?)\s+per\s+(?:qualifying\s+)?"
+        r"(?:order|unit|outcome|conversion|booking|claim|download|install|purchase|sale)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:contribution(?:\s+is)?\s*)?\$([\d,]+(?:\.\d+)?)\s+per\s+qualifying\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bcontribution(?:\s+is)?\s*\$([\d,]+(?:\.\d+)?)",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -104,16 +115,17 @@ def compute_net_value_per_outcome(
 
 
 def extract_contribution_from_limit_reason(limit_reason: Optional[str]) -> Optional[float]:
-    """Extract signed per-qualifying-outcome USD contribution from OptionCaps.limit_reason."""
+    """Extract signed per-outcome USD contribution from OptionCaps.limit_reason."""
     if not limit_reason:
         return None
-    match = _CONTRIBUTION_RE.search(limit_reason)
-    if not match:
-        return None
-    try:
-        return float(match.group(1).replace(",", ""))
-    except ValueError:
-        return None
+    for pat in _CONTRIBUTION_PATTERNS:
+        match = pat.search(limit_reason)
+        if match:
+            try:
+                return float(match.group(1).replace(",", ""))
+            except ValueError:
+                continue
+    return None
 
 
 def resolve_outcome_value_usd(
