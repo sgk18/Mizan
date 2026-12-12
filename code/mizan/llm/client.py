@@ -1,0 +1,388 @@
+"""Centralized LLM client: OpenAI-compatible + Anthropic adapters, retry, disk cache, ledger."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional, Type, TypeVar
+
+import httpx
+from openai import OpenAI
+from pydantic import BaseModel, ValidationError
+
+from mizan.config import Settings, get_settings
+
+T = TypeVar("T", bound=BaseModel)
+
+_LEDGER_LOCK = threading.Lock()
+
+
+class OfflineCacheMissError(RuntimeError):
+    """Raised in offline mode when a required LLM call is not found in the disk cache."""
+
+
+class TokenCapExceededError(RuntimeError):
+    """Raised when a case exceeds its per-case token budget."""
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    tool_calls: list[dict[str, Any]]
+    input_tokens: int
+    output_tokens: int
+    model: str
+    cached: bool
+    latency_ms: float
+    raw: dict[str, Any]
+
+
+def encode_image_data_url(image_path: str | Path, mime_type: str = "image/jpeg") -> str:
+    """Read an image file and encode it as a base64 data URL."""
+    data = Path(image_path).read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:{mime_type};base64,{b64}"
+
+
+def _canonical_hash(payload: dict[str, Any]) -> str:
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+class LLMClient:
+    """Single gateway for every LLM/VLM call across Mizan."""
+
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or get_settings()
+        self.llm_cache_dir = self.settings.cache_dir / "llm"
+        self.llm_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._openai_client: OpenAI | None = None
+        self._client_lock = threading.Lock()
+
+    def _get_openai_client(self) -> OpenAI:
+        with self._client_lock:
+            if self._openai_client is None:
+                if not self.settings.llm_api_key:
+                    raise RuntimeError("LLM_API_KEY is not configured in environment or .env")
+                self._openai_client = OpenAI(
+                    api_key=self.settings.llm_api_key,
+                    base_url=self.settings.llm_base_url,
+                    timeout=90.0,
+                    max_retries=0,
+                )
+            return self._openai_client
+
+    def _record_usage(
+        self,
+        *,
+        model: str,
+        role: str,
+        case_id: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cached: bool,
+        latency_ms: float,
+    ) -> None:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "provider": self.settings.llm_provider,
+            "model": model,
+            "role": role,
+            "case_id": case_id,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached": cached,
+            "latency_ms": round(latency_ms, 2),
+        }
+        self.settings.usage_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry, ensure_ascii=True) + "\n"
+        with _LEDGER_LOCK:
+            with self.settings.usage_ledger_path.open("a", encoding="utf-8", newline="\n") as f:
+                f.write(line)
+
+    def chat(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+        role: str = "planner",
+        case_id: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        use_cache: bool = True,
+    ) -> LLMResponse:
+        chosen_model = model or self.settings.model_planner
+        temp = self.settings.temperature if temperature is None else temperature
+        capped_tokens = min(
+            max_tokens if max_tokens is not None else self.settings.max_tokens,
+            self.settings.max_tokens,
+        )
+
+        cache_payload = {
+            "provider": self.settings.llm_provider,
+            "base_url": self.settings.llm_base_url,
+            "model": chosen_model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "response_format": response_format,
+            "temperature": temp,
+            "max_tokens": capped_tokens,
+        }
+        cache_key = _canonical_hash(cache_payload)
+        cache_file = self.llm_cache_dir / f"{cache_key}.json"
+
+        if use_cache and cache_file.exists():
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            self._record_usage(
+                model=chosen_model,
+                role=role,
+                case_id=case_id,
+                input_tokens=int(data.get("input_tokens", 0)),
+                output_tokens=int(data.get("output_tokens", 0)),
+                cached=True,
+                latency_ms=0.0,
+            )
+            return LLMResponse(
+                content=data.get("content", ""),
+                tool_calls=data.get("tool_calls", []),
+                input_tokens=int(data.get("input_tokens", 0)),
+                output_tokens=int(data.get("output_tokens", 0)),
+                model=chosen_model,
+                cached=True,
+                latency_ms=0.0,
+                raw=data.get("raw", {}),
+            )
+
+        if self.settings.offline:
+            raise OfflineCacheMissError(
+                f"Offline cache miss for role={role}, model={chosen_model}, key={cache_key[:12]}"
+            )
+
+        t0 = time.perf_counter()
+        if self.settings.llm_provider == "anthropic":
+            resp_data = self._call_anthropic_with_retry(
+                model=chosen_model,
+                messages=messages,
+                temperature=temp,
+                max_tokens=capped_tokens,
+            )
+        else:
+            resp_data = self._call_openai_with_retry(
+                model=chosen_model,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                temperature=temp,
+                max_tokens=capped_tokens,
+            )
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        if use_cache:
+            cache_file.write_text(
+                json.dumps(resp_data, ensure_ascii=True),
+                encoding="utf-8",
+            )
+
+        self._record_usage(
+            model=chosen_model,
+            role=role,
+            case_id=case_id,
+            input_tokens=int(resp_data.get("input_tokens", 0)),
+            output_tokens=int(resp_data.get("output_tokens", 0)),
+            cached=False,
+            latency_ms=latency_ms,
+        )
+
+        return LLMResponse(
+            content=resp_data.get("content", ""),
+            tool_calls=resp_data.get("tool_calls", []),
+            input_tokens=int(resp_data.get("input_tokens", 0)),
+            output_tokens=int(resp_data.get("output_tokens", 0)),
+            model=chosen_model,
+            cached=False,
+            latency_ms=latency_ms,
+            raw=resp_data.get("raw", {}),
+        )
+
+    def _call_openai_with_retry(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        response_format: dict[str, Any] | None,
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        client = self._get_openai_client()
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                completion = client.chat.completions.create(**kwargs)
+                msg = completion.choices[0].message
+                tool_calls_out: list[dict[str, Any]] = []
+                if getattr(msg, "tool_calls", None):
+                    for tc in msg.tool_calls:
+                        tool_calls_out.append(
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments,
+                                },
+                            }
+                        )
+                usage = getattr(completion, "usage", None)
+                in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                return {
+                    "content": msg.content or "",
+                    "tool_calls": tool_calls_out,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "raw": completion.model_dump() if hasattr(completion, "model_dump") else {},
+                }
+            except Exception as exc:
+                last_err = exc
+                status_code = getattr(exc, "status_code", None)
+                if status_code in (400, 401, 403, 404):
+                    break
+                if attempt == 3:
+                    break
+                time.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"OpenAI-compatible LLM call failed after retries: {last_err}") from last_err
+
+    def _call_anthropic_with_retry(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        if not self.settings.llm_api_key:
+            raise RuntimeError("LLM_API_KEY is not configured for Anthropic adapter")
+        system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+        non_sys = [m for m in messages if m.get("role") != "system"]
+        url = self.settings.llm_base_url.rstrip("/") + "/v1/messages"
+        headers = {
+            "x-api-key": self.settings.llm_api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": non_sys,
+        }
+        if system_parts:
+            body["system"] = "\n\n".join(str(p) for p in system_parts)
+
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                r = httpx.post(url, headers=headers, json=body, timeout=90.0)
+                r.raise_for_status()
+                payload = r.json()
+                text_chunks = [
+                    b.get("text", "") for b in payload.get("content", []) if b.get("type") == "text"
+                ]
+                usage = payload.get("usage", {})
+                return {
+                    "content": "".join(text_chunks),
+                    "tool_calls": [],
+                    "input_tokens": int(usage.get("input_tokens", 0)),
+                    "output_tokens": int(usage.get("output_tokens", 0)),
+                    "raw": payload,
+                }
+            except Exception as exc:
+                last_err = exc
+                if attempt == 3:
+                    break
+                time.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"Anthropic LLM call failed after retries: {last_err}") from last_err
+
+    def chat_structured(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        schema: Type[T],
+        model: str | None = None,
+        role: str = "planner",
+        case_id: str | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[T, list[LLMResponse]]:
+        """Call the model expecting JSON matching `schema`, with 1 repair attempt."""
+        responses: list[LLMResponse] = []
+        resp = self.chat(
+            messages=messages,
+            model=model,
+            role=role,
+            case_id=case_id,
+            response_format={"type": "json_object"},
+            max_tokens=max_tokens,
+        )
+        responses.append(resp)
+        try:
+            return schema.model_validate_json(_strip_json_fences(resp.content)), responses
+        except (ValidationError, ValueError) as first_err:
+            repair_messages = list(messages) + [
+                {"role": "assistant", "content": resp.content},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous JSON failed schema validation with this error:\n"
+                        f"{first_err}\n"
+                        f"Return ONLY valid JSON matching schema {schema.__name__} with no markdown fences."
+                    ),
+                },
+            ]
+            resp2 = self.chat(
+                messages=repair_messages,
+                model=model,
+                role=f"{role}_repair",
+                case_id=case_id,
+                response_format={"type": "json_object"},
+                max_tokens=max_tokens,
+            )
+            responses.append(resp2)
+            return schema.model_validate_json(_strip_json_fences(resp2.content)), responses
+
+
+def _strip_json_fences(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
