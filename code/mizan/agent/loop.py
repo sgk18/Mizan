@@ -1,1 +1,414 @@
-"""Planner tool-calling loop with caps, retries, trace logging, and degraded mode."""
+"""Planner tool-calling loop with caps, Critic review, trace logging, and degraded mode."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from mizan import solver, validators
+from mizan.agent.assemble import (
+    PlannerDraft,
+    assemble_plan,
+    build_degraded_plan,
+    plan_to_output_row,
+)
+from mizan.agent.roles import (
+    CriticVerdict,
+    build_planner_initial_message,
+    load_planner_prompt,
+    run_critic,
+)
+from mizan.agent.tools import TOOL_SCHEMAS, ToolRuntime
+from mizan.config import Settings, get_settings
+from mizan.data import snapshot as snapshot_mod
+from mizan.llm.client import (
+    LLMClient,
+    LLMResponse,
+    OfflineCacheMissError,
+    TokenCapExceededError,
+    _strip_json_fences,
+)
+from mizan.schemas import OutputRow, Plan, Snapshot, Trace
+from mizan.validators import ValidationResult
+
+MAX_TOOL_TURNS = 12
+MAX_CRITIC_ROUNDS = 2
+MAX_REVISION_TOOL_TURNS = 4
+
+
+@dataclass
+class CaseRunResult:
+    plan: Plan
+    output_row: OutputRow
+    trace: Trace
+    validation: ValidationResult
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _record_llm_response(
+    trace: Trace,
+    resp: LLMResponse,
+    role: str,
+    max_case_tokens: int,
+) -> None:
+    trace.total_input_tokens += int(resp.input_tokens)
+    trace.total_output_tokens += int(resp.output_tokens)
+    trace.llm_calls.append(
+        {
+            "timestamp": _now_iso(),
+            "role": role,
+            "model": resp.model,
+            "input_tokens": int(resp.input_tokens),
+            "output_tokens": int(resp.output_tokens),
+            "cached": bool(resp.cached),
+            "latency_ms": round(float(resp.latency_ms), 2),
+            "tool_calls": [tc.get("function", {}).get("name") for tc in resp.tool_calls],
+        }
+    )
+    if (trace.total_input_tokens + trace.total_output_tokens) > max_case_tokens:
+        raise TokenCapExceededError(
+            f"Case {trace.case_id} exceeded max_case_tokens={max_case_tokens} "
+            f"(in={trace.total_input_tokens}, out={trace.total_output_tokens})."
+        )
+
+
+def _check_token_budget(trace: Trace, max_case_tokens: int) -> None:
+    if (trace.total_input_tokens + trace.total_output_tokens) >= max_case_tokens:
+        raise TokenCapExceededError(
+            f"Case {trace.case_id} reached max_case_tokens={max_case_tokens}."
+        )
+
+
+def _try_direct_draft(
+    content: str,
+    runtime: ToolRuntime,
+    snap: Snapshot,
+) -> Plan | None:
+    if not content or not content.strip():
+        return None
+    try:
+        draft = PlannerDraft.model_validate_json(_strip_json_fences(content))
+    except (ValidationError, ValueError):
+        return None
+
+    if runtime.last_solver_result is None or runtime.last_spec != draft.constraints:
+        runtime.last_spec = draft.constraints
+        runtime.last_solver_result = solver.solve(snap, draft.constraints)
+    plan = assemble_plan(draft, snap, runtime.last_solver_result)
+    res = validators.check(plan, snap, strict_rationale_ids=False)
+    if res.ok:
+        runtime.submitted_draft = draft
+        runtime.submitted_plan = plan
+        return plan
+    return None
+
+
+def _run_planner_turns(
+    *,
+    client: LLMClient,
+    settings: Settings,
+    snap: Snapshot,
+    trace: Trace,
+    runtime: ToolRuntime,
+    messages: list[dict[str, Any]],
+    max_turns: int,
+    role_name: str,
+) -> Plan | None:
+    for turn_idx in range(1, max_turns + 1):
+        _check_token_budget(trace, settings.max_case_tokens)
+        resp = client.chat(
+            messages=messages,
+            model=settings.model_planner,
+            role=role_name,
+            case_id=snap.request.case_id,
+            tools=TOOL_SCHEMAS,
+        )
+        _record_llm_response(trace, resp, role_name, settings.max_case_tokens)
+
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": resp.content or "",
+        }
+        raw_choices = (resp.raw or {}).get("choices") or []
+        raw_msg = (
+            raw_choices[0].get("message", {})
+            if raw_choices and isinstance(raw_choices[0], dict)
+            else {}
+        )
+        if not isinstance(raw_msg, dict):
+            raw_msg = {}
+
+        if raw_msg.get("extra_content") is not None:
+            assistant_msg["extra_content"] = raw_msg["extra_content"]
+        if raw_msg.get("reasoning_content") is not None:
+            assistant_msg["reasoning_content"] = raw_msg["reasoning_content"]
+
+        raw_tool_calls = raw_msg.get("tool_calls")
+        if raw_tool_calls:
+            assistant_msg["tool_calls"] = raw_tool_calls
+        elif resp.tool_calls:
+            assistant_msg["tool_calls"] = resp.tool_calls
+        messages.append(assistant_msg)
+
+        if resp.tool_calls:
+            for tc in resp.tool_calls:
+                fn = tc.get("function", {})
+                fn_name = str(fn.get("name") or "")
+                fn_args = fn.get("arguments", "{}")
+                tool_result = runtime.execute(fn_name, fn_args)
+                trace.steps.append(
+                    {
+                        "turn": turn_idx,
+                        "role": role_name,
+                        "tool": fn_name,
+                        "arguments": fn_args,
+                        "ok": "error" not in tool_result,
+                        "result": tool_result,
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", f"call_{turn_idx}_{fn_name}"),
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+            if runtime.submitted_plan is not None:
+                return runtime.submitted_plan
+        else:
+            direct_plan = _try_direct_draft(resp.content, runtime, snap)
+            if direct_plan is not None:
+                return direct_plan
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Do not finish with free text. Call run_allocator(constraints) if not yet run, "
+                        "then call submit_plan(plan_draft) with valid PlannerDraft JSON."
+                    ),
+                }
+            )
+    return runtime.submitted_plan
+
+
+def _write_trace(trace: Trace, traces_dir: Path) -> Path:
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    out = traces_dir / f"{trace.case_id}.jsonl"
+    tmp = out.with_name(f"{out.name}.{uuid4().hex}.tmp")
+    tmp.write_text(trace.model_dump_json() + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, out)
+    return out
+
+
+def run_case(
+    case_id: str,
+    *,
+    snapshot: Snapshot | None = None,
+    client: LLMClient | None = None,
+    settings: Settings | None = None,
+    dataset_dir: str | Path | None = None,
+    requests_csv: str | Path | None = None,
+    write_trace: bool = True,
+) -> CaseRunResult:
+    """Execute Planner -> Critic -> Validator pipeline for one case with degraded fallback."""
+    cfg = settings or get_settings()
+    llm = client or LLMClient(cfg)
+    snap = snapshot or snapshot_mod.build(
+        case_id,
+        dataset_dir=dataset_dir,
+        requests_csv=requests_csv,
+    )
+    trace = Trace(case_id=snap.request.case_id, started_at=_now_iso())
+    runtime = ToolRuntime(
+        snap,
+        trace,
+        client=llm,
+        settings=cfg,
+        dataset_dir=dataset_dir,
+    )
+
+    final_plan: Plan | None = None
+    try:
+        planner_sys = load_planner_prompt()
+        initial_user = build_planner_initial_message(snap)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": planner_sys},
+            {"role": "user", "content": initial_user},
+        ]
+
+        candidate_plan = _run_planner_turns(
+            client=llm,
+            settings=cfg,
+            snap=snap,
+            trace=trace,
+            runtime=runtime,
+            messages=messages,
+            max_turns=MAX_TOOL_TURNS,
+            role_name="planner",
+        )
+
+        # If max turns elapsed without submit_plan, attempt 1 structured JSON repair.
+        if candidate_plan is None:
+            _check_token_budget(trace, cfg.max_case_tokens)
+            repair_messages = list(messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Tool turn budget reached. Return ONLY a valid JSON object matching PlannerDraft "
+                        "(keys: constraints, creative_recommendations, comparisons, evidence_refs, rationale)."
+                    ),
+                }
+            ]
+            draft, repair_resps = llm.chat_structured(
+                messages=repair_messages,
+                schema=PlannerDraft,
+                model=cfg.model_planner,
+                role="planner_final_repair",
+                case_id=snap.request.case_id,
+            )
+            for r in repair_resps:
+                _record_llm_response(trace, r, "planner_final_repair", cfg.max_case_tokens)
+            if runtime.last_solver_result is None or runtime.last_spec != draft.constraints:
+                runtime.last_spec = draft.constraints
+                runtime.last_solver_result = solver.solve(snap, draft.constraints)
+            repaired_plan = assemble_plan(draft, snap, runtime.last_solver_result)
+            val_res = validators.check(repaired_plan, snap, strict_rationale_ids=False)
+            if not val_res.ok:
+                raise RuntimeError(f"Final repaired plan failed validation: {val_res.errors}")
+            runtime.submitted_draft = draft
+            runtime.submitted_plan = repaired_plan
+            candidate_plan = repaired_plan
+
+        # Critic adversarial review loop (up to MAX_CRITIC_ROUNDS revision cycles).
+        for critic_round in range(1, MAX_CRITIC_ROUNDS + 1):
+            _check_token_budget(trace, cfg.max_case_tokens)
+            verdict, critic_resps = run_critic(
+                llm,
+                cfg,
+                snap,
+                trace,
+                candidate_plan,
+                dataset_dir=dataset_dir,
+            )
+            for r in critic_resps:
+                _record_llm_response(trace, r, f"critic_round_{critic_round}", cfg.max_case_tokens)
+            trace.steps.append(
+                {
+                    "turn": critic_round,
+                    "role": "critic",
+                    "verdict": verdict.verdict,
+                    "issues": verdict.issues,
+                }
+            )
+            if verdict.verdict == "pass":
+                final_plan = candidate_plan
+                break
+
+            if critic_round >= MAX_CRITIC_ROUNDS:
+                reason = f"Critic requested revisions after {MAX_CRITIC_ROUNDS} rounds: {'; '.join(verdict.issues)}"
+                final_plan = build_degraded_plan(
+                    snap,
+                    reason,
+                    spec=runtime.last_spec,
+                    solver_result=runtime.last_solver_result,
+                )
+                trace.degraded = True
+                trace.degraded_reason = reason
+                break
+
+            # Ask Planner to address Critic issues.
+            runtime.submitted_draft = None
+            runtime.submitted_plan = None
+            issues_text = "\n".join(f"- {iss}" for iss in verdict.issues) or "- Fix factual/constraint consistency."
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Critic review found issues with your submitted plan:\n"
+                        f"{issues_text}\n"
+                        "Revise your plan (re-run run_allocator if constraints changed, then check_plan and submit_plan)."
+                    ),
+                }
+            )
+            revised = _run_planner_turns(
+                client=llm,
+                settings=cfg,
+                snap=snap,
+                trace=trace,
+                runtime=runtime,
+                messages=messages,
+                max_turns=MAX_REVISION_TOOL_TURNS,
+                role_name=f"planner_rev_{critic_round}",
+            )
+            if revised is None:
+                prior_val = validators.check(candidate_plan, snap, strict_rationale_ids=False)
+                if prior_val.ok:
+                    trace.steps.append(
+                        {
+                            "turn": critic_round,
+                            "role": "critic_revision_fallback",
+                            "retained_prior_validated_plan": True,
+                            "issues": verdict.issues,
+                        }
+                    )
+                    final_plan = candidate_plan
+                    break
+                reason = f"Planner failed to resubmit after critic round {critic_round}: {'; '.join(verdict.issues)}"
+                final_plan = build_degraded_plan(
+                    snap,
+                    reason,
+                    spec=runtime.last_spec,
+                    solver_result=runtime.last_solver_result,
+                )
+                trace.degraded = True
+                trace.degraded_reason = reason
+                break
+            candidate_plan = revised
+
+        if final_plan is None:
+            final_plan = candidate_plan
+
+    except OfflineCacheMissError:
+        raise
+    except NotImplementedError:
+        raise
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        trace.degraded = True
+        trace.degraded_reason = reason
+        final_plan = build_degraded_plan(
+            snap,
+            reason,
+            spec=runtime.last_spec,
+            solver_result=runtime.last_solver_result,
+        )
+
+    assert final_plan is not None
+    final_val = validators.check(final_plan, snap, strict_rationale_ids=False)
+    if not final_val.ok:
+        reason = f"Post-check validation failed: {final_val.errors}"
+        trace.degraded = True
+        trace.degraded_reason = reason
+        final_plan = build_degraded_plan(snap, reason)
+        final_val = validators.check(final_plan, snap, strict_rationale_ids=False)
+
+    trace.finished_at = _now_iso()
+    if write_trace:
+        _write_trace(trace, cfg.traces_dir)
+
+    return CaseRunResult(
+        plan=final_plan,
+        output_row=plan_to_output_row(final_plan),
+        trace=trace,
+        validation=final_val,
+    )
