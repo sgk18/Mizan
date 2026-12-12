@@ -227,3 +227,40 @@ def test_property_cutoff_and_peer_isolation_across_all_537_cases() -> None:
     assert "case_01" in txt_01 and "ab-test_01" in txt_01
     txt_33 = snapshot.describe_snapshot("case_33")
     assert "Peer Benchmarks" in txt_33 and "ad_91" in txt_33
+
+
+def test_outcome_stage_guard_and_generic_creative_isolation() -> None:
+    # 1. Stage guard: even if a funnel row shares the same event name, only stage='outcome' matches
+    funnel_only = [{"report_id": "r1", "event": "ev_x", "stage": "funnel", "count": 99}]
+    assert snapshot._select_outcome_report(funnel_only, "ev_x") is None
+
+    mixed = [
+        {"report_id": "r_funnel", "event": "ev_x", "stage": "funnel", "count": 99},
+        {"report_id": "r_outcome", "event": "ev_x", "stage": "outcome", "count": 12},
+    ]
+    picked = snapshot._select_outcome_report(mixed, "ev_x")
+    assert picked is not None and picked["report_id"] == "r_outcome"
+
+    # 2. Generic creative isolation: single-change passes, multi-change / missing controls fail
+    assert snapshot._infer_isolates_creative([
+        {
+            "changed_element": "The attachment changed from video to image.",
+            "held_fixed": "Audience, placement, copy, CTA, offer, and spend held fixed.",
+        }
+    ]) is True
+    assert snapshot._infer_isolates_creative([
+        {
+            "changed_element": "Changed both the visual layout and the headline.",
+            "held_fixed": "Audience, placement, offer, and spend held fixed.",
+        }
+    ]) is False
+    assert snapshot._infer_isolates_creative([
+        {
+            "changed_element": "Added an opening line. The CTA also changed.",
+            "held_fixed": "Audience, placement, and spend held fixed.",
+        }
+    ]) is False
+    snap_01 = snapshot.build("case_01")
+    assert snap_01.ab_tests and snap_01.ab_tests[0].isolates_creative is True
+    snap_32 = snapshot.build("case_32")
+    assert snap_32.ab_tests and snap_32.ab_tests[0].isolates_creative is False

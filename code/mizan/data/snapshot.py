@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
@@ -73,11 +74,11 @@ def _select_outcome_report(
 ) -> dict[str, Any] | None:
     """Pick the latest outcome report on or before as_of (reports are pre-sorted DESC)."""
     for r in reports:
-        if r["event"] == success_event:
+        if r.get("stage") == "outcome" and r["event"] == success_event:
             return r
     if allow_fallback_outcome_stage:
         for r in reports:
-            if r["stage"] == "outcome":
+            if r.get("stage") == "outcome":
                 return r
     return None
 
@@ -316,21 +317,31 @@ def _row_to_scope_info(row: dict[str, Any]) -> ScopeInfo:
     )
 
 
+_QUOTED_TEXT_RE = re.compile(r'[“"][^”"]*[”"]')
+_MULTI_CHANGE_RE = re.compile(r"\b(?:both|multiple|several|also|different)\b")
+_CHANGE_CLAUSE_RES = (
+    re.compile(r"\badded\b"),
+    re.compile(r"\bchanged\b"),
+    re.compile(r"\breplaced\b"),
+    re.compile(r"\bremoved\b"),
+)
+
+
 def _infer_isolates_creative(ab_rows: list[dict[str, Any]]) -> bool:
     """Heuristically determine whether a completed A/B test isolates a single creative change."""
-    changed_texts = " ".join((r.get("changed_element") or "").lower() for r in ab_rows)
-    fixed_texts = " ".join((r.get("held_fixed") or "").lower() for r in ab_rows)
+    fixed_texts = " ".join(
+        _QUOTED_TEXT_RE.sub('""', r.get("held_fixed") or "") for r in ab_rows
+    ).lower()
     if not any(kw in fixed_texts for kw in ("audience", "placement", "eligibility", "market")):
         return False
-    confound_markers = (
-        "both cup composition and featured flavor",
-        "also reports a cta difference",
-        "in both ",
-    )
-    if any(m in changed_texts for m in confound_markers):
-        return False
-    if "added an opening line" in changed_texts and "cta changed" in changed_texts:
-        return False
+
+    for row in ab_rows:
+        changed = _QUOTED_TEXT_RE.sub('""', row.get("changed_element") or "").lower()
+        if _MULTI_CHANGE_RE.search(changed):
+            return False
+        clause_hits = sum(1 for pat in _CHANGE_CLAUSE_RES if pat.search(changed))
+        if clause_hits >= 2 or len(_CHANGE_CLAUSE_RES[1].findall(changed)) >= 2:
+            return False
     return True
 
 
