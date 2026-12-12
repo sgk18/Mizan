@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sys
 from pathlib import Path
@@ -65,7 +66,7 @@ def main() -> int:
         lf_only_count = raw.count(b"\n") - crlf_count
         try:
             text = raw.decode("utf-8")
-            rows = list(csv.reader(text.splitlines()))
+            rows = list(csv.reader(io.StringIO(text, newline="")))
             if rows:
                 header_ok = tuple(rows[0]) == EXPECTED_HEADER
                 row_count = max(0, len(rows) - 1)

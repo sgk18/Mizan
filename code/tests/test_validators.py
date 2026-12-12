@@ -21,15 +21,19 @@ from mizan.schemas import (  # noqa: E402
     ABComparisonRecord,
     ABTestArm,
     AllocationLine,
+    ComparisonEntry,
+    DecisionMetricEntry,
     DeliveryRecord,
     EvidenceRef,
     OptionCaps,
     OptionStats,
     OutcomeSummary,
     Plan,
+    PrimaryMetricOutput,
     Request,
     ScopeInfo,
     ScopeRef,
+    SecondaryMetricOutput,
     SecondarySummary,
     Snapshot,
     VideoSegmentRecord,
@@ -583,10 +587,250 @@ def test_no_hardcode_check_passes_repo_and_catches_violations(tmp_path: Path) ->
 
     # Hardcoded ID and brand in code/ should be flagged
     (fake_code / "mizan" / "bad.py").write_text(
-        'CASE = "case_01"\nBRAND = "Starbucks"\nCAP_BRAND = "Target"\n',
+        'CASE = "case_01"\nCAMP = "campaign_03"\nARM = "arm_01"\nBRAND = "Starbucks"\nCAP_BRAND = "Target"\n',
         encoding="utf-8",
     )
     bad_findings = no_hardcode_check.scan_codebase(fake_code, briefs_dir)
-    assert len(bad_findings) == 3
+    assert len(bad_findings) == 5
     kinds = {f.kind for f in bad_findings}
     assert kinds == {"hardcoded_id", "brand_name"}
+
+    # Square case-sensitivity check when a brief contains Square
+    square_briefs = tmp_path / "briefs"
+    square_briefs.mkdir()
+    (square_briefs / "square.md").write_text("# Square · Payments\n", encoding="utf-8")
+    (fake_code / "mizan" / "bad.py").unlink()
+    (fake_code / "mizan" / "stats.py").write_text('x = "chi-square test"\n', encoding="utf-8")
+    assert no_hardcode_check.scan_codebase(fake_code, square_briefs) == []
+    (fake_code / "mizan" / "stats2.py").write_text('x = "Square payments"\n', encoding="utf-8")
+    assert len(no_hardcode_check.scan_codebase(fake_code, square_briefs)) == 1
+
+
+def test_decision_metrics_validation() -> None:
+    opt = _make_option(spend_usd=100.0, outcome_val=20, sec_num=1, sec_den=25, sec_pct=4.0)
+    peer_opt = _make_option(ad_id="ad_peer_1", scope_id="scope_201", ad_source="peer")
+    snap = _make_snapshot(options=[opt], peer_options=[peer_opt])
+
+    def _dm(
+        *,
+        ad_id: str = "ad_101",
+        p_val: float | None = 5.0,
+        p_status: str = "confirmed",
+        s_val: float | None = 4.0,
+        s_status: str = "confirmed",
+        meets: bool | None = True,
+    ) -> DecisionMetricEntry:
+        return DecisionMetricEntry(
+            ad_variant_id=ad_id,
+            scope=ScopeRef(scope_id="scope_201"),
+            primary=PrimaryMetricOutput(name="cost_per_outcome", value=p_val, unit="USD", status=p_status),
+            secondary=SecondaryMetricOutput(
+                name="return_rate",
+                value=s_val,
+                unit="percent",
+                status=s_status,
+                operator="<=",
+                limit=10.0,
+                meets_limit=meets,
+            ),
+        )
+
+    assert check(
+        Plan(
+            case_id="case_901",
+            allocations=[AllocationLine(ad_variant_id="ad_101", scope=ScopeRef(scope_id="scope_201"), allocation_usd=100.0)],
+            unallocated_budget_usd=50.0,
+            decision_metrics=[_dm(p_val=5.02, s_val=4.03)],
+            evidence_refs=[EvidenceRef(source_id="outcome-report_901", detail="Confirmed")],
+            rationale="Fund ad_101 in scope_201.",
+        ),
+        snap,
+    ).ok is True
+
+    # Peer option in decision_metrics fails
+    res_peer = check(
+        Plan(
+            case_id="case_901",
+            allocations=[],
+            unallocated_budget_usd=150.0,
+            decision_metrics=[_dm(ad_id="ad_peer_1")],
+            evidence_refs=[EvidenceRef(source_id="case_901", detail="Budget")],
+            rationale="Hold spend.",
+        ),
+        snap,
+    )
+    assert res_peer.ok is False
+    assert any("peer option" in e for e in res_peer.errors)
+
+    # Status mismatch, meets_limit mismatch, and numeric mismatch (>0.05) fail
+    res_bad_vals = check(
+        Plan(
+            case_id="case_901",
+            allocations=[],
+            unallocated_budget_usd=150.0,
+            decision_metrics=[_dm(p_val=6.0, p_status="pending", s_val=8.0, meets=False)],
+            evidence_refs=[EvidenceRef(source_id="case_901", detail="Budget")],
+            rationale="Hold spend.",
+        ),
+        snap,
+    )
+    assert res_bad_vals.ok is False
+    assert any("primary.status" in e for e in res_bad_vals.errors)
+    assert any("secondary.meets_limit" in e for e in res_bad_vals.errors)
+    assert any("secondary.value" in e for e in res_bad_vals.errors)
+
+    # net_value and max_confirmed_outcomes formulas
+    snap_nv = _make_snapshot(options=[_make_option(spend_usd=58.0, outcome_val=19)])
+    snap_nv.request.objective = "net_value"
+    snap_nv.request.outcome_value_usd = 26.0
+    snap_nv.request.incentive_cost_usd = 0.0
+    # 19 * 26 - 58 = 436.0
+    plan_nv_ok = Plan(
+        case_id="case_901",
+        allocations=[],
+        unallocated_budget_usd=150.0,
+        decision_metrics=[_dm(p_val=436.0)],
+        evidence_refs=[EvidenceRef(source_id="case_901", detail="Budget")],
+        rationale="Hold spend.",
+    )
+    assert check(plan_nv_ok, snap_nv).ok is True
+    plan_nv_bad = plan_nv_ok.model_copy(update={"decision_metrics": [_dm(p_val=450.0)]})
+    assert check(plan_nv_bad, snap_nv).ok is False
+
+
+def test_comparisons_and_evidence_refs_validation() -> None:
+    snap = _make_snapshot()
+    snap.ab_tests = [
+        ABComparisonRecord(
+            comparison_id="ab-test_901",
+            reported_on="2026-05-10",
+            assignment_method="random",
+            changed_element="opening",
+            held_fixed="audience",
+            arms=[
+                ABTestArm(
+                    comparison_id="ab-test_901",
+                    arm_id="arm_901",
+                    assignment_method="random",
+                    changed_element="opening",
+                    held_fixed="audience",
+                    reported_on="2026-05-10",
+                    spend_usd=50.0,
+                    qualifying_outcomes=10,
+                    outcome_status="confirmed",
+                    secondary_status="confirmed",
+                )
+            ],
+        )
+    ]
+
+    # Empty evidence_refs when allocations non-empty fails
+    res_no_ev = check(_make_plan(evidence_refs=[]), snap)
+    assert res_no_ev.ok is False
+    assert any("evidence_refs must be non-empty" in e for e in res_no_ev.errors)
+
+    # Valid analyzed and proposed comparison
+    plan_ok = _make_plan()
+    plan_ok.comparisons = [
+        ComparisonEntry(
+            status="analyzed",
+            comparison_id="ab-test_901",
+            arms=["arm_901", "arm_902"],
+            varied=["opening"],
+            held_fixed=["audience"],
+            finding="Arm 1 won.",
+        ),
+        ComparisonEntry(
+            status="proposed",
+            comparison_id=None,
+            arms=["current", "new"],
+            varied=["cta"],
+            held_fixed=["audience"],
+            decision_rule="Switch if cheaper.",
+            estimated_cost_usd=40.0,
+            available_for_test_usd=50.0,
+            fits_budget=True,
+        ),
+    ]
+    assert check(plan_ok, snap).ok is True
+
+    # Bad analyzed comparison_id and inconsistent proposed test budget
+    plan_bad = _make_plan()
+    plan_bad.comparisons = [
+        ComparisonEntry(
+            status="analyzed",
+            comparison_id="ab-test_9999",
+            arms=["a", "b"],
+            varied=["x"],
+            held_fixed=["y"],
+        ),
+        ComparisonEntry(
+            status="proposed",
+            comparison_id=None,
+            arms=["a", "b"],
+            varied=["x"],
+            held_fixed=["y"],
+            estimated_cost_usd=60.0,
+            available_for_test_usd=45.0,
+            fits_budget=True,
+        ),
+    ]
+    res_bad = check(plan_bad, snap)
+    assert res_bad.ok is False
+    assert any("ab-test_9999" in e for e in res_bad.errors)
+    assert any("available_for_test_usd" in e for e in res_bad.errors)
+    assert any("fits_budget" in e for e in res_bad.errors)
+
+
+def test_zero_outcome_and_tiny_capacity_breach_fail() -> None:
+    # Even tiny allocation (0.005 < 0.01) must fail when capacity_units == 0
+    opt_zero_cap = _make_option(capacity_units=0, scope_max_usd=200.0)
+    snap_cap = _make_snapshot(budget_usd=150.0, options=[opt_zero_cap], scopes=[])
+    res_tiny = check(
+        _make_plan(
+            allocations=[AllocationLine(ad_variant_id="ad_101", scope=ScopeRef(scope_id="scope_201"), allocation_usd=0.005)],
+            unallocated=149.995,
+        ),
+        snap_cap,
+    )
+    assert res_tiny.ok is False
+    assert any("capacity_units" in e for e in res_tiny.errors)
+
+    # Zero outcomes under cost_per_outcome objective must fail any allocation > 0
+    opt_zero_out = _make_option(outcome_val=0, outcome_status="confirmed", scope_max_usd=200.0)
+    snap_out = _make_snapshot(budget_usd=150.0, options=[opt_zero_out], scopes=[])
+    res_zero_out = check(
+        _make_plan(
+            allocations=[AllocationLine(ad_variant_id="ad_101", scope=ScopeRef(scope_id="scope_201"), allocation_usd=10.0)],
+            unallocated=140.0,
+        ),
+        snap_out,
+    )
+    assert res_zero_out.ok is False
+    assert any("0 confirmed outcomes" in e for e in res_zero_out.errors)
+
+
+def test_validate_output_csv_embedded_newline_in_quoted_rationale(tmp_path: Path) -> None:
+    req_path = tmp_path / "requests.csv"
+    req_path.write_text(
+        "case_id,campaign_id,question,as_of,decision_deadline,budget_usd,objective,success_event,outcome_value_usd,incentive_cost_usd,secondary_metric,secondary_operator,secondary_limit_pct\n"
+        "case_901,campaign_99,Q?,2026-06-01,2026-06-05,150.0,cost_per_outcome,order,,,return_rate,<=,10.0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    out_csv = tmp_path / "out_multiline_rationale.csv"
+    with out_csv.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(EXPECTED_HEADER)
+        writer.writerow([
+            "case_901",
+            '[{"ad_variant_id":"ad_101","scope":{"scope_id":"scope_201"},"allocation_usd":100}]',
+            "50",
+            "[]",
+            "[]",
+            "[]",
+            '[{"source_id":"case_901","detail":"Budget $150"}]',
+            "Fund ad_101 in scope_201.\nSecond line of rationale.",
+        ])
+    res = validate_output_csv(out_csv, req_path, expected_count=1)
+    assert res.ok is True, res.errors

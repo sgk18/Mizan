@@ -13,7 +13,7 @@ from typing import Iterable
 
 
 ID_PATTERN = re.compile(
-    r"\b(?:case|scope|ad|outcome-report|secondary-report|ad-limit|ab-test|video-segment|delivery)_\d+\b",
+    r"\b(?:case|campaign|scope|ad|arm|outcome-report|secondary-report|ad-limit|ab-test|video-segment|delivery)_\d+\b",
     re.IGNORECASE,
 )
 
@@ -28,6 +28,7 @@ CASE_SENSITIVE_BRANDS = {
     "Nike",
     "Postman",
     "Ramp",
+    "Square",
     "Stripe",
     "Target",
 }

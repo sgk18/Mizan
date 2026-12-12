@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import re
@@ -53,6 +54,7 @@ _ROW_MODEL_MAP = {
 }
 
 BUDGET_TOLERANCE_USD = 0.01
+METRIC_TOLERANCE = 0.05
 
 _ZERO_ALLOC_PHRASES_RE = re.compile(
     r"\b(?:no\s+allocation|zero\s+allocation|allocate\s+nothing|hold\s+all\s+spend|spend\s+\$0(?:\.00)?|\$0(?:\.00)?\s+allocated)\b",
@@ -218,6 +220,133 @@ def _check_rationale(
             )
 
 
+def _check_decision_metrics(
+    plan: Plan,
+    snapshot: Snapshot,
+    option_map: dict[tuple[str, str], OptionStats],
+    peer_map: dict[tuple[str, str], OptionStats],
+    errors: list[str],
+) -> None:
+    objective = snapshot.request.objective
+    for idx, entry in enumerate(plan.decision_metrics):
+        pair = (entry.ad_variant_id, entry.scope.scope_id)
+        opt = option_map.get(pair)
+        if opt is None:
+            if pair in peer_map:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) references a peer option; only campaign options are allowed."
+                )
+            else:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) does not exist in snapshot.options."
+                )
+            continue
+
+        if opt.ad_source != "campaign":
+            errors.append(
+                f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) has ad_source={opt.ad_source!r}; only 'campaign' options are allowed."
+            )
+
+        if opt.outcome.status in ("confirmed", "pending") and entry.primary.status != opt.outcome.status:
+            errors.append(
+                f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) primary.status is {entry.primary.status!r}, expected {opt.outcome.status!r}."
+            )
+
+        if opt.secondary.status in ("confirmed", "pending"):
+            if entry.secondary.status != opt.secondary.status:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) secondary.status is {entry.secondary.status!r}, expected {opt.secondary.status!r}."
+                )
+            if entry.secondary.meets_limit != opt.secondary.meets_limit:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) secondary.meets_limit is {entry.secondary.meets_limit!r}, expected {opt.secondary.meets_limit!r}."
+                )
+
+        if (
+            opt.outcome.status == "confirmed"
+            and entry.primary.status == "confirmed"
+            and opt.outcome.value is not None
+        ):
+            expected_primary: Optional[float] = None
+            if objective == "cost_per_outcome":
+                if opt.outcome.value > 0:
+                    expected_primary = opt.spend_usd / opt.outcome.value
+                elif entry.primary.value is not None:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) reports primary.value={entry.primary.value!r} when outcome.value=0."
+                    )
+            elif objective == "max_confirmed_outcomes":
+                expected_primary = float(opt.outcome.value)
+            elif objective == "net_value" and snapshot.request.outcome_value_usd is not None:
+                incentive = snapshot.request.incentive_cost_usd or 0.0
+                expected_primary = (
+                    opt.outcome.value * (snapshot.request.outcome_value_usd - incentive)
+                    - opt.spend_usd
+                )
+
+            if expected_primary is not None:
+                if entry.primary.value is None:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) confirmed primary.value is missing (expected {expected_primary:.2f})."
+                    )
+                elif abs(float(entry.primary.value) - expected_primary) > METRIC_TOLERANCE:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) primary.value={entry.primary.value} differs from snapshot {expected_primary:.2f}."
+                    )
+
+        if opt.secondary.status == "confirmed" and entry.secondary.status == "confirmed":
+            expected_sec: Optional[float] = None
+            if (
+                opt.secondary.numerator is not None
+                and opt.secondary.denominator is not None
+                and opt.secondary.denominator > 0
+            ):
+                expected_sec = round(100.0 * opt.secondary.numerator / opt.secondary.denominator, 2)
+            elif opt.secondary.value_pct is not None:
+                expected_sec = float(opt.secondary.value_pct)
+
+            if expected_sec is not None:
+                if entry.secondary.value is None:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) confirmed secondary.value is missing (expected {expected_sec:.2f})."
+                    )
+                elif abs(float(entry.secondary.value) - expected_sec) > METRIC_TOLERANCE:
+                    errors.append(
+                        f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) secondary.value={entry.secondary.value} differs from snapshot {expected_sec:.2f}."
+                    )
+
+
+def _check_comparisons(
+    plan: Plan,
+    snapshot: Snapshot,
+    errors: list[str],
+) -> None:
+    valid_comp_ids = {ab.comparison_id for ab in snapshot.ab_tests}
+    for idx, comp in enumerate(plan.comparisons):
+        if comp.status == "analyzed":
+            if not comp.comparison_id or comp.comparison_id not in valid_comp_ids:
+                errors.append(
+                    f"comparisons[{idx}] analyzed comparison_id {comp.comparison_id!r} not found in snapshot.ab_tests."
+                )
+        elif comp.status == "proposed":
+            if comp.available_for_test_usd is not None:
+                if abs(float(comp.available_for_test_usd) - float(plan.unallocated_budget_usd)) > BUDGET_TOLERANCE_USD:
+                    errors.append(
+                        f"comparisons[{idx}] available_for_test_usd=${comp.available_for_test_usd:.2f} does not match unallocated_budget_usd=${plan.unallocated_budget_usd:.2f}."
+                    )
+            if comp.estimated_cost_usd is not None and comp.fits_budget is not None:
+                avail = (
+                    float(comp.available_for_test_usd)
+                    if comp.available_for_test_usd is not None
+                    else float(plan.unallocated_budget_usd)
+                )
+                expected_fits = float(comp.estimated_cost_usd) <= avail + BUDGET_TOLERANCE_USD
+                if comp.fits_budget != expected_fits:
+                    errors.append(
+                        f"comparisons[{idx}] fits_budget={comp.fits_budget!r} contradicts estimated_cost_usd=${comp.estimated_cost_usd:.2f} vs available=${avail:.2f}."
+                    )
+
+
 def check(
     plan: Plan,
     snapshot: Snapshot,
@@ -310,6 +439,10 @@ def check(
             )
         if opt.outcome.value is None:
             errors.append(f"Funded option ({ad_id}, {scope_id}) has missing primary outcome value.")
+        elif snapshot.request.objective == "cost_per_outcome" and opt.outcome.value == 0 and amt > 0:
+            errors.append(
+                f"Funded option ({ad_id}, {scope_id}) has 0 confirmed outcomes; cost_per_outcome is unavailable so allocation > 0 is not allowed."
+            )
 
         if opt.secondary.status != "confirmed":
             errors.append(
@@ -326,9 +459,9 @@ def check(
             )
 
         if opt.caps.capacity_units is not None:
-            if opt.caps.capacity_units <= 0 and amt > BUDGET_TOLERANCE_USD:
+            if opt.caps.capacity_units <= 0 and amt > 0:
                 errors.append(
-                    f"Funded option ({ad_id}, {scope_id}) allocation ${amt:.2f} exceeds 0 capacity_units."
+                    f"Funded option ({ad_id}, {scope_id}) allocation ${amt:.2f} exceeds {opt.caps.capacity_units} capacity_units."
                 )
             elif opt.outcome.value is not None and opt.outcome.value > 0:
                 cpo = opt.spend_usd / opt.outcome.value
@@ -351,6 +484,14 @@ def check(
                 errors.append(
                     f"Scope {scope_id} total allocation ${scope_total:.2f} exceeds scope_max_usd ${cap:.2f}."
                 )
+
+    _check_decision_metrics(plan, snapshot, option_map, peer_map, errors)
+    _check_comparisons(plan, snapshot, errors)
+
+    if (plan.allocations or plan.decision_metrics) and not plan.evidence_refs:
+        errors.append(
+            "evidence_refs must be non-empty when allocations or decision_metrics are non-empty."
+        )
 
     valid_source_ids = _collect_valid_source_ids(snapshot)
     for idx, ref in enumerate(plan.evidence_refs):
@@ -506,12 +647,13 @@ def validate_output_csv(
         else:
             errors.append(msg)
 
-    lines = text.splitlines()
-    if not lines:
+    if not text:
         return ValidationResult(ok=False, errors=errors + ["Output CSV is empty."], warnings=warnings)
 
-    reader = csv.reader(lines)
+    reader = csv.reader(io.StringIO(text, newline=""))
     parsed_rows = list(reader)
+    if not parsed_rows:
+        return ValidationResult(ok=False, errors=errors + ["Output CSV is empty."], warnings=warnings)
     header = parsed_rows[0]
     if tuple(header) != EXPECTED_HEADER:
         errors.append(f"Header mismatch: expected {list(EXPECTED_HEADER)}, got {header}.")
