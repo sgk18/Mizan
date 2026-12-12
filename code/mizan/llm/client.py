@@ -241,7 +241,8 @@ class LLMClient:
             kwargs["response_format"] = response_format
 
         last_err: Exception | None = None
-        for attempt in range(4):
+        max_attempts = 6
+        for attempt in range(max_attempts):
             try:
                 completion = client.chat.completions.create(**kwargs)
                 msg = completion.choices[0].message
@@ -277,9 +278,12 @@ class LLMClient:
                 status_code = getattr(exc, "status_code", None)
                 if status_code in (400, 401, 403, 404):
                     break
-                if attempt == 3:
+                if status_code != 429 and attempt >= 3:
                     break
-                time.sleep(min(2 ** attempt, 8))
+                if attempt == max_attempts - 1:
+                    break
+                backoff = min(2 ** (attempt + 1), 30) if status_code == 429 else min(2 ** attempt, 8)
+                time.sleep(backoff)
         raise RuntimeError(f"OpenAI-compatible LLM call failed after retries: {last_err}") from last_err
 
     def _call_anthropic_with_retry(

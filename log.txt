@@ -248,3 +248,120 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Files: code/mizan/schemas.py, code/mizan/data/snapshot.py, code/mizan/config.py, DECISIONS.md, HANDOFF.md, docs/BOARD.md, docs/STATUS.md
+
+## [2026-12-12T20:27:27+05:30] Team 2 Metrics and MILP Allocation Solver
+
+User Prompt:
+[Summary: Team 2 Wave 2 brief from Team 0 to implement deterministic metrics (code/mizan/metrics.py), MILP allocator and sensitivity analysis (code/mizan/solver.py), and acceptance/property tests (code/tests/test_solver.py) in worktree C:\projects\mizan-wt-t2.]
+
+Agent Response Summary:
+Implemented deterministic metric calculators (compute_cost_per_outcome, evaluate_secondary_limit, wilson_interval, compute_net_value, compute_net_value_per_outcome, extract_contribution_from_limit_reason, option_to_decision_metric, build_decision_metrics) in code/mizan/metrics.py, integer/binary MILP allocator (solve) and compute_sensitivity in code/mizan/solver.py using scipy.optimize.milp, and 8 acceptance/property tests in code/tests/test_solver.py. Achieved 37/37 (100%) exact allocations, unallocated_budget_usd, and decision_metrics match against dataset/sample_output.csv, and 500/500 zero hard-constraint allocation violations on dataset/marketing_requests.csv. Identified a handoff edge case in code/mizan/validators.py line 250 where primary.status='unavailable' on confirmed 0-outcome cost_per_outcome options (10 scored cases) or unresolved outcome_value_usd net_value options (6 scored cases before ConstraintSpec extraction) triggers a status-match error against opt.outcome.status=='confirmed'.
+
+Actions:
+- Implemented code/mizan/metrics.py with Wilson 95% intervals, pooled secondary rate evaluation, fallback regex extraction of signed '$X.XX per qualifying ...' from OptionCaps.limit_reason, and primary.status='unavailable' for confirmed 0-outcome cost_per_outcome.
+- Implemented code/mizan/solver.py with sorted (ad_id, scope_id) candidate ordering for order invariance, whole-dollar integer variables x_i and binary indicators y_i for indivisible quotes ('no partial placement', 'indivisible', 'full block price', 'for this full $'), floored projected outcome/net-value reservation evaluation (refusing <= $0 net value such as case_470), post-solve cap re-verification, and Wilson/1-event/pending/cap-headroom sensitivity notes.
+- Created code/tests/test_solver.py and verified: pytest code/tests/test_solver.py -v -> 8/8 passed in 21.86s; full suite pytest code/tests -v -> 51/51 passed in 42.78s; python scripts/no_hardcode_check.py -> exit code 0 (34 files, 0 violations).
+- Committed owned files to branch wt/t2-solver (commit cb93276).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t2-solver
+Worktree: C:\projects\mizan-wt-t2
+Parent Agent: Team 0
+Files: code/mizan/metrics.py, code/mizan/solver.py, code/tests/test_solver.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+## [2026-12-12T20:32:34+05:30] SESSION START
+
+tool=Antigravity IDE
+Repo Root: C:\projects\Mizan
+Branch: wt/t4-agent
+Worktree: C:\projects\mizan-wt-t4
+Parent Agent: Team 0
+
+## [2026-12-12T20:32:34+05:30] Team 4 Agent Runtime Implementation
+
+User Prompt:
+[Summary: Team 4 Wave 2 brief from Team 0 to implement the Planner/Critic agent runtime, 12 cutoff-safe tools, deterministic assembly/CSV writer, async CLI with resume & cost guard, prompts, and acceptance tests in C:\projects\mizan-wt-t4.]
+
+Agent Response Summary:
+Implemented the full Team 4 agent runtime across code/mizan/agent/ (tools.py, roles.py, assemble.py, loop.py, __init__.py), code/mizan/prompts/ (planner.md, critic.md), code/main.py, and code/tests/test_agent.py. Fixed two critical integration bugs discovered during live Gemini 3.5 Flash Lite smoke testing: (1) Gemini 3.5 OpenAI-compatible tool_calls require extra_content.google.thought_signature on multi-turn assistant messages, so loop.py recovers full raw tool_calls from LLMResponse.raw without modifying llm/client.py; (2) LLMs serializing full ConstraintSpec emit included_ads=[] / included_scopes=[] instead of null, so tools.py normalizes empty allowlists to None and planner.md specifies the exact PlannerDraft JSON schema (cutting case_02/case_03 token usage by 66-71%). Verified 56/56 pytest tests pass (13/13 new test_agent.py tests), 0 hardcode violations across 34 files, and 3/3 live smoke cases (degraded=False, valid=True, $0.0119 total) with identical byte-for-byte --offline replay (0 API calls).
+
+Actions:
+- Implemented code/mizan/agent/tools.py with 12 OpenAI-format tools (Use when / Do NOT use when descriptions), <untrusted_data> wrapping, as_of cutoff enforcement, pooled query_performance, peer comparability flags, ConstraintSpec normalization, and check_plan/submit_plan validator gates.
+- Implemented code/mizan/agent/assemble.py with deterministic decision_metrics (via mizan.metrics), analyzed/proposed comparison math (estimated_cost_usd, available_for_test_usd, fits_budget, fits_deadline), degraded fallback builder, and atomic UTF-8 LF compact-JSON CSV writer.
+- Implemented code/mizan/agent/roles.py, code/mizan/agent/loop.py (max 12 tool turns, token cap, JSON repair, thought_signature passthrough, up to 2 Critic revision rounds, Trace JSONL output), and prompts/planner.md + prompts/critic.md.
+- Implemented code/main.py async CLI (--limit, --cases, --input, --output, --workers, --resume, --offline) with 500-case cost_guard ($22.0 cap after 37+ cases).
+- Added 13 acceptance/fault-injection/offline/injection/math tests in code/tests/test_agent.py; verified pytest code/tests -> 56/56 passed, scripts/no_hardcode_check.py -> 0 violations, and 3-case live + offline smoke test -> exit 0 with identical CSV bytes.
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t4-agent
+Worktree: C:\projects\mizan-wt-t4
+Parent Agent: Team 0
+Files: code/mizan/agent/__init__.py, code/mizan/agent/tools.py, code/mizan/agent/roles.py, code/mizan/agent/assemble.py, code/mizan/agent/loop.py, code/mizan/prompts/planner.md, code/mizan/prompts/critic.md, code/main.py, code/tests/test_agent.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+## [2026-12-12T20:37:10+05:30] Team 2 Gate G2 Red Team Review Fixes
+
+User Prompt:
+[Summary: Fix 2 MINOR items (solver.py value_pct None guard, metrics.py contribution regex broadening) and verify build_decision_metrics across all 500 scored cases in test_solver.py in C:\projects\mizan-wt-t2.]
+
+Agent Response Summary:
+Applied both Gate G2 Red Team MINOR fixes and expanded scored-500 verification in test_solver.py. Guarded opt.secondary.value_pct None formatting in compute_sensitivity (computing from numerator/denominator or 'N/A'), broadened _CONTRIBUTION_PATTERNS in metrics.py to match '$X.XX per [qualifying] <noun>' and 'Contribution is $X.XX', and verified build_decision_metrics(snap) across all 500 scored cases (484/500 pass validators.check() directly; 10 CPO zero-outcome + 6 net_value missing-value cases report primary.status='unavailable'). Committed on wt/t2-solver (5961320).
+
+Actions:
+- Updated code/mizan/solver.py (compute_sensitivity secondary.value_pct None guard).
+- Updated code/mizan/metrics.py (_CONTRIBUTION_PATTERNS broadened).
+- Updated code/tests/test_solver.py (500-case build_decision_metrics check, regex tests, value_pct=None sensitivity test).
+- Ran python -m pytest code/tests/test_solver.py -v -> 8/8 passed in 21.98s; python scripts/no_hardcode_check.py -> exit code 0 (34 files, 0 violations).
+- Committed fixes to branch wt/t2-solver (commit 5961320).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t2-solver
+Worktree: C:\projects\mizan-wt-t2
+Parent Agent: Team 0
+Files: code/mizan/metrics.py, code/mizan/solver.py, code/tests/test_solver.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+## [2026-12-12T20:39:15+05:30] Team 4 Gate G2 Red Team Review Fixes
+
+User Prompt:
+[Summary: Fix 1 CRITICAL, 6 MAJOR, and 3 MINOR Gate G2 Red Team Review issues in C:\projects\mizan-wt-t4, add regression tests, re-run pytest and no_hardcode_check, commit on wt/t4-agent.]
+
+Agent Response Summary:
+Fixed all 10 Gate G2 Red Team Review findings across code/mizan/agent/assemble.py, tools.py, roles.py, loop.py, code/main.py, code/mizan/prompts/planner.md, and code/tests/test_agent.py. Updated build_decision_metrics() to delegate directly to Team 2's metrics.build_decision_metrics(snapshot, spec) / metrics.option_to_decision_metric(opt, request, spec), fixed --resume --cases/--limit row preservation and partial-batch flush on abort in main.py, stopped ToolRuntime.execute from swallowing OfflineCacheMissError/TokenCapExceededError, preserved message-level extra_content/reasoning_content in loop.py, wrapped remaining untrusted fields (injection_details, peer brands/regions/countries/incomparability reasons), prevented submit_plan constraints={} from clobbering prior non-default run_allocator constraints, documented custom caps/pair exclusions/full-budget reservation flags in planner.md, and applied all 3 minor improvements (reporting_days=0 default, retaining valid candidate_plan when Critic revision turns exhaust, excluding ineligible options in non-option query_performance pooling). Verified 19/19 test_agent.py tests, 62/62 full pytest suite, and 0 violations in scripts/no_hardcode_check.py.
+
+Actions:
+- Updated code/mizan/agent/assemble.py (Team 2 metrics.build_decision_metrics/option_to_decision_metric delegation, wrap_snapshot_summary_untrusted helper, reporting_days=0 fallback).
+- Updated code/mizan/agent/tools.py and roles.py (re-raise OfflineCacheMissError/TokenCapExceededError/NotImplementedError, preserve prior last_spec when submit_plan receives empty defaults, wrap injection_details/peer_brand/peer_region/peer_country/incomparability_reasons, pool only eligible options for non-option query_performance groups).
+- Updated code/mizan/agent/loop.py (preserve message-level extra_content/reasoning_content and per-tool-call extra_content; retain prior validated candidate_plan on Critic revision turn exhaustion).
+- Updated code/main.py (preserve all existing valid rows in input CSV order under --resume --cases/--limit; flush completed rows in try/finally on CostCapExceededError/OfflineCacheMissError).
+- Updated code/mizan/prompts/planner.md (custom_scope_caps, custom_ad_caps, ad_id:scope_id exclusions, full-budget reservation rules).
+- Added 6 regression tests/assertions in code/tests/test_agent.py; verified pytest code/tests/test_agent.py -> 19/19 passed (4.67s), pytest code/tests -> 62/62 passed (18.80s), no_hardcode_check.py -> 0 violations (34 files).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t4-agent
+Worktree: C:\projects\mizan-wt-t4
+Parent Agent: Team 0
+Files: code/mizan/agent/assemble.py, code/mizan/agent/tools.py, code/mizan/agent/roles.py, code/mizan/agent/loop.py, code/main.py, code/mizan/prompts/planner.md, code/tests/test_agent.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+
+## [2026-12-12T20:42:00+05:30] Gate G2 Passed and Merged
+
+User Prompt:
+[Gate G2 Red Team review, cross-team fixes, merge, and 71/71 verification]
+
+Agent Response Summary:
+Ran Gate G2 Red Team review across wt/t2-solver and wt/t4-agent (2 critical, 7 major, 5 minor findings). Fixed validators.py zero-outcome/unresolved net_value checks and client.py extra_content preservation on main; Teams 2 and 4 fixed all remaining findings (metrics.build_decision_metrics signature alignment, --resume --cases preservation, partial-batch flush, OfflineCacheMissError propagation, submit_plan constraint preservation, untrusted wrapping, planner.md reservation guidance). Merged both branches with --no-ff and verified 71/71 tests passing and 500/500 scored solver+metrics validation pass.
+
+Actions:
+- Merged wt/t2-solver (5961320) and wt/t4-agent (95e5086) into main via --no-ff.
+- Updated test_solver.py assertion from 484 to 500 after validators.py fix; verified 71/71 pytest pass and 0 hardcode violations.
+- Updated DECISIONS.md, HANDOFF.md, docs/BOARD.md, docs/STATUS.md.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Files: code/mizan/validators.py, code/mizan/llm/client.py, code/tests/test_solver.py, code/tests/test_validators.py, DECISIONS.md, HANDOFF.md, docs/BOARD.md, docs/STATUS.md

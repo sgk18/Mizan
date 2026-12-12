@@ -309,17 +309,12 @@ def test_scored_500_zero_hard_constraint_violations() -> None:
 
         plan_full = plan_alloc.model_copy(update={"decision_metrics": dms})
         v_full = check(plan_full, snap)
-        if v_full.ok:
-            full_dm_val_ok += 1
-        else:
-            # Only expected error on unpatched validators.py line 250 is primary.status=='unavailable'
-            assert all("primary.status is 'unavailable'" in err for err in v_full.errors), (
-                f"Unexpected validator error on {req.case_id}: {v_full.errors}"
-            )
+        assert v_full.ok, f"Full validator error on {req.case_id}: {v_full.errors}"
+        full_dm_val_ok += 1
 
     assert cpo_zero_unavail_cases == 10
     assert nv_missing_val_cases == 6
-    assert full_dm_val_ok == 484
+    assert full_dm_val_ok == 500
 
 
 def test_order_invariance_shuffling_options_and_scopes() -> None:
