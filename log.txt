@@ -365,3 +365,23 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Files: code/mizan/validators.py, code/mizan/llm/client.py, code/tests/test_solver.py, code/tests/test_validators.py, DECISIONS.md, HANDOFF.md, docs/BOARD.md, docs/STATUS.md
+
+## [2026-12-12T21:02:00+05:30] Gate G3 37-Case End-to-End Verification
+
+User Prompt:
+[Gate G3 end-to-end sample verification and prompt/citation calibration]
+
+Agent Response Summary:
+Ran full 37-case end-to-end sample batch via gemini-3.5-flash-lite (--workers 2), scoring 37/37 valid (0 degraded), 36/37 (97.3%) exact allocations, 37/37 (100%) unallocated and decision_metrics_json, $0.1352 total cost (~$1.83 projected for 500 cases). Tested a planner.md edit on 5 cases, saw case_01 regress, reverted planner.md, kept assemble.py deterministic evidence_refs enrichment (jumping citation recall from 21.3% to 97.7%), and added bare-ad_id cap-duplication warnings in tools.py. Re-ran full 37-case verification and requested Gate G3 Go/No-Go from human sponsor.
+
+Actions:
+- Ran python code/main.py --input dataset/sample_marketing_requests.csv --output .cache/sample_g3_output.csv --workers 2 -> 37/37 valid, 0 degraded, $0.1352.
+- Edited and reverted code/mizan/prompts/planner.md after 5-case check showed case_01 regression (D409).
+- Kept assemble.py evidence_refs enrichment and added bare-ad_id cap warning in tools.py; re-ran 37 cases into .cache/sample_g3_v2.csv -> 36/37 (97.3%) allocations, 37/37 (100%) unallocated & metrics, 97.7% evidence recall, validate_output PASS (37 rows, LF).
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Files: code/mizan/agent/assemble.py, code/mizan/agent/tools.py, DECISIONS.md, docs/BOARD.md, docs/STATUS.md

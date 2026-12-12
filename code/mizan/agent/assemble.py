@@ -311,8 +311,13 @@ def assemble_plan(
     filtered_refs = [
         ref for ref in _dedup_evidence_refs(draft.evidence_refs) if ref.source_id in valid_ids
     ]
-    if (solver_result.allocations or decision_metrics) and not filtered_refs:
-        filtered_refs = _fallback_evidence_refs(snapshot, decision_metrics)
+    fallback_refs = _fallback_evidence_refs(snapshot, decision_metrics)
+    if solver_result.allocations or decision_metrics or not filtered_refs:
+        seen_sids = {r.source_id for r in filtered_refs}
+        for fref in fallback_refs:
+            if fref.source_id not in seen_sids:
+                filtered_refs.append(fref)
+                seen_sids.add(fref.source_id)
 
     rationale = " ".join((draft.rationale or "").splitlines()).strip()
     if not rationale:

@@ -795,11 +795,37 @@ class ToolRuntime:
         result = solver.solve(self.snapshot, spec)
         self.last_spec = spec
         self.last_solver_result = result
-        return {
+        cap_warnings: list[str] = []
+        for cap_key, cap_val in spec.custom_ad_caps.items():
+            if ":" in cap_key:
+                continue
+            matching_opts = [
+                o for o in self.snapshot.options
+                if o.ad_id == cap_key and o.eligible and o.ad_source == "campaign"
+            ]
+            has_same_db_cap = any(
+                o.caps.ad_max_usd is not None and abs(o.caps.ad_max_usd - cap_val) <= 0.01
+                for o in matching_opts
+            )
+            restricted_others = [
+                o.scope_id for o in matching_opts
+                if o.caps.ad_max_usd is None or o.caps.ad_max_usd > cap_val + 0.01
+            ]
+            if has_same_db_cap and restricted_others:
+                cap_warnings.append(
+                    f"Bare ad_id '{cap_key}' in custom_ad_caps ({cap_val}) duplicates an existing single-scope DB ad_limit "
+                    f"and unintentionally caps other eligible scope(s) {restricted_others}. "
+                    f"Unless the request restricts '{cap_key}' in ALL scopes, remove '{cap_key}' from custom_ad_caps "
+                    f"or key it as '{cap_key}:<scope_id>' and re-run run_allocator."
+                )
+        out_payload: dict[str, Any] = {
             "budget_usd": self.snapshot.request.budget_usd,
             "constraints_applied": spec.model_dump(),
             "solver_result": result.model_dump(),
         }
+        if cap_warnings:
+            out_payload["warnings"] = cap_warnings
+        return out_payload
 
     def _prepare_draft(self, args: dict[str, Any]) -> tuple[PlannerDraft | None, str | None]:
         raw_draft = args.get("plan_draft") if "plan_draft" in args else args
