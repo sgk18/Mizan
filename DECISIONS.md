@@ -13,3 +13,27 @@
 
 ## Known Limitations (Running List for Interview)
 - (To be populated as waves progress)
+
+## D101–D106: Data & Snapshot Layer (Team 1, Wave 1)
+- **D101 (`stage='outcome'` & `reported_on <= as_of`)**: Filter `outcome_reports` and `secondary_reports` by `reported_on <= as_of` (latest by `reported_on DESC, report_id DESC`) and require `stage = 'outcome'` matching `request.success_event`. Measured effect: `37/37` sample cases and `270/270` `decision_metrics_json` entries matched within `0.011`.
+- **D102 (Pending vs Confirmed & Delivery Pooling)**: Treat `NULL` count/numerator with `settles_on >= as_of` as `status='pending'` (never `0`). Pool multi-delivery options by summing numerators/denominators/counts with weakest-link status propagation. Measured effect: `43/500` scored cases flagged pending; `case_107` pooled rate `8.55%` (`80/936`, vs wrong rate-average `8.76%`).
+- **D103 (`ad_limits` dual cutoff)**: Filter `ad_limits` by BOTH `effective_on <= as_of` AND `reported_on <= as_of`. Measured effect: blocks all `68` future-effective limit rows.
+- **D104 (Peer ad isolation)**: Keep `ad_source='peer'` strictly in `snapshot.peer_options` (`0` peer ads in `snapshot.options` across `537/537` cases; `168/500` scored cases have peer benchmarks).
+- **D105–D106 (Rules ledger & generic A/B isolation)**: Documented R1–R10 in [docs/data_findings.md](docs/data_findings.md). Replaced dataset-specific phrases with generic multi-change heuristics in `_infer_isolates_creative`. Measured effect: `7/7` snapshot tests pass.
+
+## D301–D306: Creative Intelligence (Team 3, Wave 1)
+- **D301 (SHA-256 media dedup & carousels)**: 88 files in `dataset/media/` hash to 84 unique SHA-256 assets; carousel ads split on newlines. Measured effect: `84/84` unique assets cached (`0` failures), avoiding 4 duplicate VLM calls.
+- **D302 (>40s video sampling & timestamp banners)**: Sample `<=40s` videos at 1 fps; `>40s` videos at 40 evenly spaced frames with `#N MM:SS (Xms)` headers on 8-frame contact sheets. Measured effect: `10/10` (100%) manual spot-check agreement rate across 10 videos.
+- **D303 (Injection defense-in-depth)**: Wrap untrusted creative text in case-insensitive `<untrusted_data>` tags, scan `scenes`, `on_screen_text`, `opening_shot`, `claims_made`, `ad_copy`, and `cta` deterministically, and keep degraded placeholders out of the persistent cache.
+- **D304 (Free-tier quota fallback during precompute)**: `gemini-3.5-flash` hit a 20 RPD Free Tier cap after 20 assets; completed remaining 64/84 assets via `gemini-3.5-flash-lite` (15 RPM). Total precompute: `213,478` in + `45,835` out tokens (`$0.0358` est.); 2nd run makes `0` API calls.
+- **D305–D306 (Language check & segment mapping)**: Primary `language_check` compares ad copy language to scope language while exposing `media_language_warning`; segment mapping includes inter-frame gap fallback. Measured effect: `13/13` creative tests pass.
+
+## D501–D504: Hard-Constraint & CSV Validators (Team 5, Wave 1)
+- **D501 (`strict_rationale_ids=False` default)**: 26/37 sample rationales omit `scope_XX` and 13/37 omit `ad_XX`, so missing funded IDs emit warnings by default while contradictions/empty rationale fail hard.
+- **D502 (Decision metrics, comparisons, zero-outcome, & capacity checks)**: `validators.check()` cross-checks `decision_metrics` against `Snapshot`, validates `analyzed` `comparison_id`s and `proposed` budget math, blocks funding `outcome=0` under `cost_per_outcome`, and enforces `capacity_units <= 0`.
+- **D503–D504 (RFC-4180 CSV & AST anti-hardcode)**: Use `csv.reader(io.StringIO(...))` + raw-byte LF check (`dataset/sample_output.csv` uses CRLF so `--allow-crlf` validates samples while strict LF guards our output). `scripts/no_hardcode_check.py` scans AST strings & comments across 34 files (`0` violations). Measured effect: `23/23` validator tests pass.
+
+## D003: Model Default & Schema Extension for Reservation/Block Terms (Gate G1 Integration)
+- **Context**: `gemini-3.5-flash` is capped at 20 RPD / 5 RPM on the Free Tier key, whereas `gemini-3.5-flash-lite` supports OpenAI tool-calling (`function` call verified) and higher throughput (15 RPM, 64+ calls completed). Additionally, inspecting `case_36`, `case_44`, `case_59`, `case_63`, `case_145` revealed per-ad contribution terms and indivisible full-budget reservations in `question` and `ad_limits.reason`.
+- **Decision**: Set `MODEL_PLANNER` and `MODEL_CRITIC` defaults to `gemini-3.5-flash-lite`; add `OptionCaps.limit_reason` and optional `ConstraintSpec` fields (`ad_outcome_values`, `indivisible_options`, `max_selected_options`, `floor_projected_outcomes`, `reserve_full_budget`) with safe defaults in `schemas.py` and surface `limit_reason` in `describe_snapshot`.
+- **Measured Effect**: Zero regressions on existing 43 tests; Planner and Solver now receive all per-ad contribution terms and indivisible reservation flags directly from cutoff-filtered `ad_limits`.

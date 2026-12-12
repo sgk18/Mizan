@@ -400,6 +400,11 @@ def _build_option_stats(
                 else None
             ),
             ad_limit_ids=ad_limit_ids,
+            limit_reason=(
+                str(latest_ad_limit["reason"])
+                if latest_ad_limit and latest_ad_limit.get("reason") is not None
+                else None
+            ),
         )
         eligible = bool(scope_info.eligible)
 
@@ -735,6 +740,16 @@ def describe_snapshot(
             f"{opt.ad_id} | {opt.scope_id} | {opt.eligible} | ${opt.spend_usd:.2f} | {out_str} | "
             f"{_compute_primary_display(opt, req)} | {sec_str} | {opt.secondary.meets_limit} | {ad_cap} | {sc_cap} | {pend}"
         )
+
+    ad_limit_notes = [
+        f"{','.join(opt.caps.ad_limit_ids)} ({opt.ad_id}, {opt.scope_id}): {opt.caps.limit_reason}"
+        for opt in snap.options
+        if opt.caps.limit_reason
+    ]
+    if ad_limit_notes:
+        lines.append("")
+        lines.append("Active Ad Limits / Terms (as of cutoff):")
+        lines.extend(ad_limit_notes)
 
     if snap.peer_options:
         lines.append("")

@@ -120,6 +120,7 @@ class OptionCaps(BaseModel):
     ad_max_usd: Optional[float] = None
     capacity_units: Optional[int] = None
     ad_limit_ids: list[str] = Field(default_factory=list)
+    limit_reason: Optional[str] = None
 
 
 class OptionStats(BaseModel):
@@ -235,6 +236,11 @@ class ConstraintSpec(BaseModel):
     counting_notes: Optional[str] = None
     custom_scope_caps: dict[str, float] = Field(default_factory=dict)
     custom_ad_caps: dict[str, float] = Field(default_factory=dict)
+    ad_outcome_values: dict[str, float] = Field(default_factory=dict)
+    indivisible_options: list[str] = Field(default_factory=list)
+    max_selected_options: Optional[int] = None
+    floor_projected_outcomes: bool = False
+    reserve_full_budget: bool = False
     test_pricing: Optional[TestPricing] = None
     test_deadline: Optional[str] = None
     demands: DemandFlags = Field(default_factory=DemandFlags)

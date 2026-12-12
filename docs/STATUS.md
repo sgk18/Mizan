@@ -1,8 +1,8 @@
 # Mizan Status Update
 
-- **Wave**: 0 Complete -> Starting Wave 1
-- **Done**: Frozen `mizan/schemas.py`, `mizan/config.py`, `mizan/llm/client.py`, Wave 0 stubs under `code/`, `scripts/scoreboard.py`. Verified `gemini-3.5-flash` text+image+cache+offline pings.
-- **Measured**: Text ping 9in/3out (3.5s), Lite ping 9in/4out (0.9s), Image ping 1091in/12out (3.9s), cache hit 0ms, `usage.jsonl` populated.
-- **Risks**: 146 questions carry extra text constraints; Team 1's `docs/data_findings.md` must uncover all sample aggregation/rounding/cutoff rules cleanly.
-- **Next**: Spawn Wave 1 in parallel worktrees: Team 1 (Data/Snapshot), Team 3 (Creative Intelligence), Team 5 (Validators/Scripts).
-- **Schedule Delta**: On schedule (Wave 0 finished at 19:58 IST, target 20:30 IST; +32 min ahead).
+- **Wave**: 1 Complete (Gate G1 Passed) -> Starting Wave 2
+- **Done**: Merged `wt/t1-data`, `wt/t3-creative`, `wt/t5-qa` into `main` with `--no-ff` after fixing all 10 Red Team findings. Verified `43/43` unit tests, `no_hardcode_check` (0 violations), and `validate_output` (37/37 sample rows).
+- **Measured**: 37/37 sample metric reproduction (270/270 entries), 84/84 unique media cached ($0.0358, 10/10 spot check), 537/537 cases pass cutoff & peer isolation.
+- **Risks**: `gemini-3.5-flash` hit a 20 RPD Free Tier cap on this API key; testing `gemini-3.5-flash-lite` tool calling and rate limits for Planner/Critic before 500-case run.
+- **Next**: Spawn Wave 2 in parallel worktrees: Team 2 (Metrics & MILP Solver) and Team 4 (Agent Runtime & CLI).
+- **Schedule Delta**: Ahead of schedule (Gate G1 passed at 20:18 IST vs target 23:30 IST; +3h 12m buffer).
