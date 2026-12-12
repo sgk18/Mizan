@@ -377,7 +377,10 @@ def _build_degraded_rationale(
             f"${_format_money_str(unalloc)} remains unallocated."
         )
     pending_note = _describe_pending_sensitivity(snapshot)
-    return f"{base}{pending_note} [Deterministic fallback: {reason}]"
+    short_reason = (reason or "LLM fallback").splitlines()[0].split(" - [")[0].strip()
+    if len(short_reason) > 100:
+        short_reason = short_reason[:97].rstrip() + "..."
+    return f"{base}{pending_note} [Deterministic fallback: {short_reason}]"
 
 
 def build_degraded_plan(

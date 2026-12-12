@@ -385,3 +385,42 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Files: code/mizan/agent/assemble.py, code/mizan/agent/tools.py, DECISIONS.md, docs/BOARD.md, docs/STATUS.md
+
+## [2026-12-12T21:32:00+05:30] Gate G3 Approved and Wave 3 Started
+
+User Prompt:
+go
+
+Agent Response Summary:
+Human sponsor approved Gate G3. Tagged commit d2687e4 as g3, updated docs/BOARD.md, and launched Wave 3 starting with the first 20 scored cases (--limit 20 --workers 2 --resume) for hand inspection before resuming the remaining 480 cases.
+
+Actions:
+- git tag -f g3 d2687e4
+- Started python code/main.py --limit 20 --workers 2 --resume writing to output.csv.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Tag: g3
+
+## [2026-12-12T21:42:00+05:30] Wave 3 First-20 Inspection and Free-Tier 500 RPD Block
+
+User Prompt:
+[Wave 3 execution and 20-row hand inspection]
+
+Agent Response Summary:
+Completed first 20 scored cases into output.csv ($0.0464). Inspected all 20 rows against their Snapshot evidence: rows 1-16 (case_36..case_58) all passed with degraded=False, valid=True, exact budget reconciliation, eligible scopes, confirmed secondary limits, and 0 bad source_ids (including per-ad signed contribution terms in case_36/case_44 and outcome-threshold filtering in case_43). Rows 17-20 (case_59..case_62) entered degraded fallback due to Gemini Free Tier 500 RPD limit on gemini-3.5-flash-lite (retryDelay ~57000s / 15h51m). Sanitized _build_degraded_rationale in assemble.py so raw error payloads stay in Trace.degraded_reason rather than output.csv rationale, logged D410, and paused to ask human sponsor for higher-quota credentials.
+
+Actions:
+- Inspected 20/20 rows in output.csv against Snapshot and traces (16/16 pre-quota non-degraded, 4/20 quota-degraded).
+- Patched code/mizan/agent/assemble.py (_build_degraded_rationale sanitization).
+- Updated DECISIONS.md (D410) and docs/STATUS.md.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: awaiting billed Gemini key, Pair endpoint, or permission to use environment OPENAI_API_KEY.

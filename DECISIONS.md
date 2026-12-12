@@ -55,3 +55,8 @@
 - **Kept**:
   1. Deterministic `evidence_refs` enrichment in `assemble.py` (appends missing `Snapshot` primary/secondary/scope/ad-limit/ab-test IDs to Planner refs). Measured effect: jumped `evidence_source_recall_avg` from `21.3%` to `91.5%` on the 5-case subset.
   2. Tool-level ambiguity warning in `tools.py:_run_allocator` when a bare `ad_id` in `custom_ad_caps` duplicates a single-scope DB `ad_limit` while restricting other scopes of the same `ad_id`.
+
+## D410: Wave 3 First-20 Inspection & Gemini Free-Tier 500 RPD Block
+- **Context**: Ran first 20 scored cases (`case_36`–`case_62`) into `output.csv` (`$0.0464`). Hand inspection confirmed `16/16` pre-quota cases (`case_36`–`case_58`) passed with `degraded=False`, `valid=True`, exact budget reconciliation, eligible scopes, confirmed secondary limits, and `0` invalid `source_id`s.
+- **Finding 1 (Degraded rationale polish)**: Cases `case_59`–`case_62` hit Gemini Free Tier `500 RPD` (`RESOURCE_EXHAUSTED`, reset ~`15h51m`) and leaked full raw RPC JSON into `rationale`. Updated `_build_degraded_rationale` in `assemble.py` to truncate/sanitize the fallback reason in `rationale` while keeping full diagnostics in `Trace.degraded_reason`.
+- **Blocker**: Current Gemini API key reached its `500 RPD` Free Tier daily limit on `gemini-3.5-flash-lite` (and `gemini-3.5-flash` is capped at `20 RPD`). Need human sponsor authorization/credentials (billed Gemini key, Pair endpoint, or permission to use environment `OPENAI_API_KEY`) to complete the remaining 484 cases.
