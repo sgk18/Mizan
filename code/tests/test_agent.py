@@ -992,3 +992,94 @@ def test_query_performance_excludes_ineligible_in_non_option_groups(tmp_path: Pa
     for row in res["rows"]:
         assert all(opt_info["eligible"] is True for opt_info in row["eligible_options"])
 
+
+def test_daily_quota_429_model_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daily RPD 429 on primary model immediately fails over to fallback model and logs serving model."""
+    from dataclasses import replace
+    from mizan.llm import client as client_mod
+
+    with client_mod._EXHAUSTED_LOCK:
+        client_mod._EXHAUSTED_MODELS.clear()
+
+    base = _make_settings(tmp_path)
+    settings = replace(
+        base,
+        model_planner="gemini-primary-exhausted",
+        llm_fallback_models=("gemini-primary-exhausted", "gemini-backup-ok"),
+    )
+    llm = LLMClient(settings)
+    seen_models: list[str] = []
+
+    def _fake_call(self, *, model: str, **kw):
+        seen_models.append(model)
+        if model == "gemini-primary-exhausted":
+            raise client_mod._DailyQuotaExhaustedError("GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded")
+        return {
+            "content": "OK_BACKUP",
+            "tool_calls": [],
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "raw": {},
+        }
+
+    monkeypatch.setattr(LLMClient, "_call_openai_with_retry", _fake_call)
+    r1 = llm.chat(messages=[{"role": "user", "content": "hi"}], role="planner")
+    r2 = llm.chat(messages=[{"role": "user", "content": "hi2"}], role="planner")
+    assert r1.model == "gemini-backup-ok"
+    assert r1.content == "OK_BACKUP"
+    assert r2.model == "gemini-backup-ok"
+    # Second call skips primary immediately without hitting it again
+    assert seen_models == ["gemini-primary-exhausted", "gemini-backup-ok", "gemini-backup-ok"]
+    with client_mod._EXHAUSTED_LOCK:
+        client_mod._EXHAUSTED_MODELS.clear()
+
+
+def test_rerun_degraded_replaces_only_degraded_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--resume --rerun-degraded re-runs degraded rows while keeping clean existing rows."""
+    import main as cli_main
+    from mizan.agent.assemble import build_degraded_plan, plan_to_output_row, write_output_csv
+
+    settings = _make_settings(tmp_path)
+    req_csv = tmp_path / "reqs.csv"
+    with (resolve_dataset_dir() / "sample_marketing_requests.csv").open("r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    req_csv.write_text("\n".join(lines[:3]) + "\n", encoding="utf-8", newline="\n")
+
+    snap1 = snapshot_mod.build("case_01", requests_csv=req_csv)
+    snap2 = snapshot_mod.build("case_02", requests_csv=req_csv)
+    row1 = plan_to_output_row(build_degraded_plan(snap1, "Quota 429"))
+    row2 = plan_to_output_row(build_degraded_plan(snap2, "Clean"))
+    row2 = row2.model_copy(update={"rationale": "Clean non-degraded rationale for ad_05 in scope_54 ($77) and ad_04 in scope_40 ($77), $17 unallocated."})
+    out_csv = tmp_path / "out.csv"
+    write_output_csv([row1, row2], out_csv)
+
+    (settings.traces_dir / "case_01.jsonl").write_text(json.dumps({"case_id": "case_01", "degraded": True}) + "\n", encoding="utf-8")
+    (settings.traces_dir / "case_02.jsonl").write_text(json.dumps({"case_id": "case_02", "degraded": False}) + "\n", encoding="utf-8")
+
+    rerun_calls: list[str] = []
+
+    def _fake_run_case(cid: str, **kw):
+        rerun_calls.append(cid)
+        plan = build_degraded_plan(snap1, "Recovered")
+        plan = plan.model_copy(update={"degraded": False, "rationale": "Recovered rationale for ad_12 in scope_110 ($55) and ad_13 in scope_29 ($110), $15 unallocated."})
+        return type("Res", (), {
+            "output_row": plan_to_output_row(plan),
+            "plan": plan,
+            "trace": Trace(case_id=cid, started_at="2026-06-05T00:00:00Z", degraded=False),
+            "validation": type("V", (), {"ok": True})(),
+        })()
+
+    monkeypatch.setattr(cli_main, "get_settings", lambda offline=None: settings)
+    monkeypatch.setattr(cli_main, "run_case", _fake_run_case)
+
+    rc = cli_main.main(["--input", str(req_csv), "--output", str(out_csv), "--resume", "--rerun-degraded", "--workers", "1"])
+    assert rc == 0
+    assert rerun_calls == ["case_01"]
+    with out_csv.open("r", encoding="utf-8") as f:
+        rows = {r["case_id"]: r for r in csv.DictReader(f)}
+    assert "Recovered" in rows["case_01"]["rationale"]
+    assert "Clean non-degraded" in rows["case_02"]["rationale"]
+
+

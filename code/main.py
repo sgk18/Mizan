@@ -26,6 +26,10 @@ from mizan.schemas import OutputRow, Request  # noqa: E402
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-3.5-flash": (0.15, 0.60),
     "gemini-3.5-flash-lite": (0.075, 0.30),
+    "gemini-3.1-flash-lite": (0.075, 0.30),
+    "gemini-3.1-flash-lite-preview": (0.075, 0.30),
+    "gemini-3-flash-preview": (0.15, 0.60),
+    "gemini-3.7-flash": (0.15, 0.60),
 }
 COST_GUARD_MIN_CASES = 37
 COST_GUARD_TARGET_CASES = 500
@@ -217,8 +221,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", type=str, default=None, help="Output CSV path (default: output.csv)")
     p.add_argument("--workers", type=int, default=8, help="Concurrent worker count")
     p.add_argument("--resume", action="store_true", help="Skip cases already valid in output CSV")
+    p.add_argument("--rerun-degraded", action="store_true", help="With --resume, re-run rows marked degraded in traces or rationale")
     p.add_argument("--offline", action="store_true", help="Replay from cache only; fail on cache miss")
     return p
+
+
+def _is_degraded_row(cid: str, row: OutputRow, traces_dir: Path) -> bool:
+    trace_path = traces_dir / f"{cid}.jsonl"
+    if trace_path.exists():
+        try:
+            first = trace_path.read_text(encoding="utf-8").splitlines()[0]
+            if bool(json.loads(first).get("degraded", False)):
+                return True
+        except Exception:
+            pass
+    return "[Deterministic fallback:" in (row.rationale or "")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -237,6 +254,15 @@ def main(argv: list[str] | None = None) -> int:
     existing_valid: dict[str, OutputRow] = {}
     if args.resume:
         existing_valid = load_valid_existing_rows(output_path)
+        if args.rerun_degraded and existing_valid:
+            degraded_cids = [
+                cid for cid, row in existing_valid.items()
+                if _is_degraded_row(cid, row, settings.traces_dir)
+            ]
+            for cid in degraded_cids:
+                del existing_valid[cid]
+            if degraded_cids:
+                print(f"Rerunning {len(degraded_cids)} previously degraded case(s): {degraded_cids[:10]}", flush=True)
 
     pending = [r for r in requests if r.case_id not in existing_valid]
     if existing_valid:

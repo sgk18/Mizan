@@ -41,5 +41,4 @@ Your job is to inspect as-of campaign evidence using your tools, extract any req
      - `proposed`: `{"status": "proposed", "comparison_id": null, "arms": ["..."], "varied": ["..."], "held_fixed": ["..."], "decision_rule": "<primary improvement + secondary limit after settlement>"}` (deterministic assembly computes `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, `fits_deadline` from `ConstraintSpec`).
    - `evidence_refs`: list of `{"source_id": "<exact ID from tools>", "detail": "<concise factual claim>"}` covering `case_id`, eligible/cited `scope_*`, `outcome-report_*`, `secondary-report_*`, `delivery_*`, `ad-limit_*`, `ab-test_*`, `video-segment_*`, `ad_*`.
    - `rationale`: explicitly name all funded `ad_id` and `scope_id`s, exact dollar amounts from `run_allocator`, unallocated amount (never contradict `unallocated_budget_usd`), pending/ineligible/capped constraints, and directly answer every sub-question in the request.
-6. Call `check_plan(plan_draft)` to verify hard constraints. Fix any errors returned.
-7. Call `submit_plan(plan_draft)` to finalize.
+6. Call `submit_plan(plan_draft)` directly (`submit_plan` validates hard constraints automatically and returns any errors to fix; use `check_plan` only if previewing an intermediate draft). Fix any returned errors and resubmit.

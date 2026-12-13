@@ -424,3 +424,63 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Open questions: awaiting billed Gemini key, Pair endpoint, or permission to use environment OPENAI_API_KEY.
+
+## [2026-12-13T09:24:00+05:30] Session Resume and Context Rebuild
+
+User Prompt:
+resume
+
+Agent Response Summary:
+Rebuilt context after server restart from docs/BOARD.md, docs/STATUS.md, DECISIONS.md, HANDOFF.md, log.txt, git log, git worktree list, and tags. Verified main is clean at 3bb9a07 (tags g1, g2, g3), output.csv has 20/500 rows (16 non-degraded, 4 quota-degraded), and .env is unchanged (still pointing to Gemini Free Tier gemini-3.5-flash-lite). Reported 8-line status and reiterated the API credential decision needed to complete the remaining 484 scored cases before 15:00 IST.
+
+Actions:
+- Read docs/BOARD.md, docs/STATUS.md, DECISIONS.md, HANDOFF.md, and tail of log.txt.
+- Checked git log --oneline -15, git worktree list (main only), git tags (g1, g2, g3), .env metadata, and output.csv (20 rows).
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Tag: g3 (3bb9a07 ahead of g3)
+Open questions: awaiting billed Gemini key, Pair endpoint, or permission to use environment OPENAI_API_KEY.
+
+## [2026-12-13T09:26:00+05:30] Prompt 7 Precondition Check (Gate G4 Not Passed)
+
+User Prompt:
+[Prompt 7 specification: bounded self-learning loop]
+
+Agent Response Summary:
+Checked Gate G4 precondition on docs/BOARD.md: W3-fullrun is still in 'doing' (20/500 rows in output.csv; blocked at case_59..case_62 by Gemini Free Tier 500 RPD limit on gemini-3.5-flash-lite). Per Prompt 7 precondition rules, stopped without launching Team 7 and reiterated the credential authorization needed to complete Wave 3 (500 rows) and pass Gate G4 first.
+
+Actions:
+- Verified Gate G4 status in docs/BOARD.md (not yet passed).
+- Appended precondition check to log.txt.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: awaiting authorization to switch .env to OPENAI_API_KEY or a billed Gemini/Pair key to complete Wave 3.
+
+## [2026-12-13T09:35:00+05:30] Gemini Failover Pool and Wave 3 Resumed
+
+User Prompt:
+gemni is only fine
+
+Agent Response Summary:
+Kept Gemini-only configuration. Probed active Gemini models on the key and confirmed tool-calling support on gemini-3.1-flash-lite, gemini-3.1-flash-lite-preview, gemini-3-flash-preview, and gemini-3.7-flash. Implemented daily-quota 429 failover (LLM_FALLBACK_MODELS) in llm/client.py and config.py, streamlined planner.md to call submit_plan directly, added --rerun-degraded to main.py, verified case_59..case_62 pass 4/4 non-degraded ($0.0075, ~45% fewer tokens), added 2 unit tests in test_agent.py (21/21 pass), and resumed Wave 3 in checkpointed batches (--limit 140 --workers 2 --resume --rerun-degraded).
+
+Actions:
+- Updated code/mizan/config.py, code/mizan/llm/client.py, code/mizan/prompts/planner.md, code/main.py, .env.example, code/.env.example, and .env (gitignored).
+- Added test_daily_quota_429_model_failover and test_rerun_degraded_replaces_only_degraded_rows in code/tests/test_agent.py.
+- Verified 21/21 agent tests pass and 0 hardcode violations; verified 4/4 live pass on case_59..case_62 ($0.0075).
+- Launched Wave 3 batch 1 (up to 140/500 rows into output.csv).
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Files: code/mizan/config.py, code/mizan/llm/client.py, code/mizan/prompts/planner.md, code/main.py, code/tests/test_agent.py, DECISIONS.md

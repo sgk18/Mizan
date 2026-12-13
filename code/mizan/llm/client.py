@@ -21,6 +21,8 @@ from mizan.config import Settings, get_settings
 T = TypeVar("T", bound=BaseModel)
 
 _LEDGER_LOCK = threading.Lock()
+_EXHAUSTED_LOCK = threading.Lock()
+_EXHAUSTED_MODELS: set[str] = set()
 
 
 class OfflineCacheMissError(RuntimeError):
@@ -29,6 +31,21 @@ class OfflineCacheMissError(RuntimeError):
 
 class TokenCapExceededError(RuntimeError):
     """Raised when a case exceeds its per-case token budget."""
+
+
+class _DailyQuotaExhaustedError(RuntimeError):
+    """Internal signal that a model hit its daily RPD quota and should fail over immediately."""
+
+
+def _is_daily_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    lowered = msg.lower()
+    return (
+        "perday" in lowered
+        or "generaterequestsperday" in lowered
+        or "per day" in lowered
+        or "requests per day" in lowered
+    )
 
 
 @dataclass
@@ -127,75 +144,105 @@ class LLMClient:
             self.settings.max_tokens,
         )
 
-        cache_payload = {
-            "provider": self.settings.llm_provider,
-            "base_url": self.settings.llm_base_url,
-            "model": chosen_model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": tool_choice,
-            "response_format": response_format,
-            "temperature": temp,
-            "max_tokens": capped_tokens,
-        }
-        cache_key = _canonical_hash(cache_payload)
-        cache_file = self.llm_cache_dir / f"{cache_key}.json"
+        candidate_models: list[str] = [chosen_model]
+        for fb in getattr(self.settings, "llm_fallback_models", ()):
+            if fb and fb not in candidate_models:
+                candidate_models.append(fb)
 
-        if use_cache and cache_file.exists():
-            data = json.loads(cache_file.read_text(encoding="utf-8"))
-            self._record_usage(
-                model=chosen_model,
-                role=role,
-                case_id=case_id,
-                input_tokens=int(data.get("input_tokens", 0)),
-                output_tokens=int(data.get("output_tokens", 0)),
-                cached=True,
-                latency_ms=0.0,
-            )
-            return LLMResponse(
-                content=data.get("content", ""),
-                tool_calls=data.get("tool_calls", []),
-                input_tokens=int(data.get("input_tokens", 0)),
-                output_tokens=int(data.get("output_tokens", 0)),
-                model=chosen_model,
-                cached=True,
-                latency_ms=0.0,
-                raw=data.get("raw", {}),
-            )
+        def _cache_file_for(m_name: str) -> tuple[str, Path]:
+            payload = {
+                "provider": self.settings.llm_provider,
+                "base_url": self.settings.llm_base_url,
+                "model": m_name,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "response_format": response_format,
+                "temperature": temp,
+                "max_tokens": capped_tokens,
+            }
+            ck = _canonical_hash(payload)
+            return ck, self.llm_cache_dir / f"{ck}.json"
 
+        if use_cache:
+            for cand in candidate_models:
+                _, cfile = _cache_file_for(cand)
+                if cfile.exists():
+                    data = json.loads(cfile.read_text(encoding="utf-8"))
+                    self._record_usage(
+                        model=cand,
+                        role=role,
+                        case_id=case_id,
+                        input_tokens=int(data.get("input_tokens", 0)),
+                        output_tokens=int(data.get("output_tokens", 0)),
+                        cached=True,
+                        latency_ms=0.0,
+                    )
+                    return LLMResponse(
+                        content=data.get("content", ""),
+                        tool_calls=data.get("tool_calls", []),
+                        input_tokens=int(data.get("input_tokens", 0)),
+                        output_tokens=int(data.get("output_tokens", 0)),
+                        model=cand,
+                        cached=True,
+                        latency_ms=0.0,
+                        raw=data.get("raw", {}),
+                    )
+
+        primary_key, _ = _cache_file_for(chosen_model)
         if self.settings.offline:
             raise OfflineCacheMissError(
-                f"Offline cache miss for role={role}, model={chosen_model}, key={cache_key[:12]}"
+                f"Offline cache miss for role={role}, model={chosen_model}, key={primary_key[:12]}"
             )
 
+        with _EXHAUSTED_LOCK:
+            active_models = [m for m in candidate_models if m not in _EXHAUSTED_MODELS]
+        if not active_models:
+            active_models = list(candidate_models)
+
+        last_err: Exception | None = None
+        serving_model = active_models[0]
+        resp_data: dict[str, Any] | None = None
         t0 = time.perf_counter()
-        if self.settings.llm_provider == "anthropic":
-            resp_data = self._call_anthropic_with_retry(
-                model=chosen_model,
-                messages=messages,
-                temperature=temp,
-                max_tokens=capped_tokens,
-            )
-        else:
-            resp_data = self._call_openai_with_retry(
-                model=chosen_model,
-                messages=messages,
-                tools=tools,
-                tool_choice=tool_choice,
-                response_format=response_format,
-                temperature=temp,
-                max_tokens=capped_tokens,
-            )
+        for cand in active_models:
+            serving_model = cand
+            try:
+                if self.settings.llm_provider == "anthropic":
+                    resp_data = self._call_anthropic_with_retry(
+                        model=cand,
+                        messages=messages,
+                        temperature=temp,
+                        max_tokens=capped_tokens,
+                    )
+                else:
+                    resp_data = self._call_openai_with_retry(
+                        model=cand,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        response_format=response_format,
+                        temperature=temp,
+                        max_tokens=capped_tokens,
+                    )
+                break
+            except _DailyQuotaExhaustedError as exc:
+                last_err = exc
+                with _EXHAUSTED_LOCK:
+                    _EXHAUSTED_MODELS.add(cand)
+                continue
+        if resp_data is None:
+            raise RuntimeError(f"All candidate models exhausted daily quota: {last_err}") from last_err
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         if use_cache:
+            _, cache_file = _cache_file_for(serving_model)
             cache_file.write_text(
                 json.dumps(resp_data, ensure_ascii=True),
                 encoding="utf-8",
             )
 
         self._record_usage(
-            model=chosen_model,
+            model=serving_model,
             role=role,
             case_id=case_id,
             input_tokens=int(resp_data.get("input_tokens", 0)),
@@ -209,7 +256,7 @@ class LLMClient:
             tool_calls=resp_data.get("tool_calls", []),
             input_tokens=int(resp_data.get("input_tokens", 0)),
             output_tokens=int(resp_data.get("output_tokens", 0)),
-            model=chosen_model,
+            model=serving_model,
             cached=False,
             latency_ms=latency_ms,
             raw=resp_data.get("raw", {}),
@@ -276,6 +323,8 @@ class LLMClient:
             except Exception as exc:
                 last_err = exc
                 status_code = getattr(exc, "status_code", None)
+                if status_code == 429 and _is_daily_quota_error(exc):
+                    raise _DailyQuotaExhaustedError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
                 if status_code != 429 and attempt >= 3:

@@ -60,3 +60,11 @@
 - **Context**: Ran first 20 scored cases (`case_36`–`case_62`) into `output.csv` (`$0.0464`). Hand inspection confirmed `16/16` pre-quota cases (`case_36`–`case_58`) passed with `degraded=False`, `valid=True`, exact budget reconciliation, eligible scopes, confirmed secondary limits, and `0` invalid `source_id`s.
 - **Finding 1 (Degraded rationale polish)**: Cases `case_59`–`case_62` hit Gemini Free Tier `500 RPD` (`RESOURCE_EXHAUSTED`, reset ~`15h51m`) and leaked full raw RPC JSON into `rationale`. Updated `_build_degraded_rationale` in `assemble.py` to truncate/sanitize the fallback reason in `rationale` while keeping full diagnostics in `Trace.degraded_reason`.
 - **Blocker**: Current Gemini API key reached its `500 RPD` Free Tier daily limit on `gemini-3.5-flash-lite` (and `gemini-3.5-flash` is capped at `20 RPD`). Need human sponsor authorization/credentials (billed Gemini key, Pair endpoint, or permission to use environment `OPENAI_API_KEY`) to complete the remaining 484 cases.
+
+## D411: Gemini Model Pool Failover, `--rerun-degraded`, & Direct `submit_plan`
+- **Context**: User confirmed Gemini-only policy. Probing active models on the Gemini key confirmed `gemini-3.1-flash-lite`, `gemini-3.1-flash-lite-preview`, `gemini-3-flash-preview`, and `gemini-3.7-flash` all have quota and tool-calling support (`tool_calls=1`), while `gemini-3.5-flash-lite` (`500 RPD`) had averaged `5.44` calls/case due to calling `check_plan` before `submit_plan`.
+- **Decision**:
+  1. Added `LLM_FALLBACK_MODELS` + immediate `_DailyQuotaExhaustedError` failover in `llm/client.py` and `config.py` (recording actual serving model per call in `usage.jsonl`).
+  2. Updated `planner.md` to call `submit_plan` directly (since `submit_plan` already validates hard constraints and returns errors).
+  3. Added `--rerun-degraded` to `code/main.py` so previously quota-degraded rows (`case_59`–`case_62`) are replaced cleanly on `--resume`.
+- **Measured Effect**: `case_59`–`case_62` re-ran `4/4` `degraded=False, valid=True` in `30s` at `$0.0075` total (`$0.001875/case`, `~45%` fewer input tokens than `gemini-3.5-flash-lite`). `21/21` agent tests pass.

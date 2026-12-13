@@ -54,6 +54,7 @@ class Settings:
     cache_dir: Path
     usage_ledger_path: Path
     traces_dir: Path
+    llm_fallback_models: tuple[str, ...] = ()
 
 
 def get_settings(offline: bool | None = None) -> Settings:
@@ -72,6 +73,9 @@ def get_settings(offline: bool | None = None) -> Settings:
     )
     traces_dir = Path(os.environ.get("MIZAN_TRACES_DIR", str(CODE_DIR / "traces")))
 
+    raw_fallbacks = os.environ.get("LLM_FALLBACK_MODELS", "")
+    fallback_models = tuple(m.strip() for m in raw_fallbacks.split(",") if m.strip())
+
     return Settings(
         llm_base_url=base_url,
         llm_api_key=api_key,
@@ -88,4 +92,5 @@ def get_settings(offline: bool | None = None) -> Settings:
         cache_dir=cache_dir,
         usage_ledger_path=usage_ledger_path,
         traces_dir=traces_dir,
+        llm_fallback_models=fallback_models,
     )
