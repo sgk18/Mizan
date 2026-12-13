@@ -10,7 +10,7 @@ import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
@@ -32,6 +32,9 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-3.1-flash-lite-preview": (0.075, 0.30),
     "gemini-3-flash-preview": (0.15, 0.60),
     "gemini-3.7-flash": (0.15, 0.60),
+    "gemini-4-hydrogen": (0.15, 0.60),
+    "gemma-4-26b-a4b-it": (0.075, 0.30),
+    "gemma-4-31b-it": (0.075, 0.30),
 }
 COST_GUARD_MIN_CASES = 37
 COST_GUARD_TARGET_CASES = 500
@@ -172,6 +175,8 @@ async def _run_batch(
     workers: int,
     batch_started_iso: str,
     results_out: dict[str, OutputRow] | None = None,
+    on_checkpoint: Callable[[], None] | None = None,
+    checkpoint_interval: int = 10,
 ) -> dict[str, OutputRow]:
     sem = asyncio.Semaphore(max(1, workers))
     client = LLMClient(settings)
@@ -213,6 +218,8 @@ async def _run_batch(
                 since_iso=batch_started_iso,
                 cost_cap_usd=settings.cost_cap_usd,
             )
+            if on_checkpoint is not None and checkpoint_interval > 0 and completed % checkpoint_interval == 0:
+                on_checkpoint()
     finally:
         pending_tasks = [t for t in tasks if not t.done()]
         for t in pending_tasks:
@@ -309,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
                     workers=args.workers,
                     batch_started_iso=batch_started_iso,
                     results_out=new_rows,
+                    on_checkpoint=lambda: write_output_csv(_collect_merged_rows(), output_path),
                 )
             )
     except (CostCapExceededError, OfflineCacheMissError) as exc:
