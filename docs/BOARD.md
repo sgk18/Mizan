@@ -9,6 +9,6 @@
 | T5-validators | Team 5 | 1 | done | G1 | 24/24 pytest, no_hardcode 0 violations (34 files), sample_output 37/37 pass | 2026-12-12T20:42+05:30 |
 | T2-solver | Team 2 | 2 | done | G2 | 37/37 (100%) sample match, 500/500 full validator pass, 8/8 solver pytest | 2026-12-12T20:42+05:30 |
 | T4-agent | Team 4 | 2 | done | G3 | 37/37 valid, 0 degraded, 97.3% alloc, 100% metrics, 97.7% refs, $1.83 proj | 2026-12-12T21:02+05:30 |
-| W3-fullrun | Team 0 | 3 | doing | G4 | g3 tagged; running first 20 scored cases -> then 500 | 2026-12-12T21:32+05:30 |
+| W3-fullrun | Team 0 | 3 | blocked | G4 | 140/500 rows (91 clean, 49 degraded); all Free Tier Gemini RPD exhausted | 2026-12-13T10:12+05:30 |
 | T5-evaluator | Team 5 | 6 | todo | G5 | 100% hard-fault catch, >=90% reasoning-fault catch | 2026-12-12T21:02+05:30 |
 | T6-packaging | Team 6 | 6 | todo | G6 | clean zip extracts and runs --limit 3 | 2026-12-12T21:02+05:30 |

@@ -23,9 +23,10 @@ def resolve_dataset_dir(explicit: str | Path | None = None) -> Path:
     candidates = []
     if explicit:
         candidates.append(Path(explicit))
-    env_dir = os.environ.get("MIZAN_DATASET_DIR")
-    if env_dir:
-        candidates.append(Path(env_dir))
+    for env_key in ("DATASET_DIR", "MIZAN_DATASET_DIR"):
+        env_dir = os.environ.get(env_key)
+        if env_dir:
+            candidates.append(Path(env_dir))
     candidates.extend([
         Path.cwd() / "dataset",
         REPO_ROOT / "dataset",
@@ -54,6 +55,7 @@ class Settings:
     cache_dir: Path
     usage_ledger_path: Path
     traces_dir: Path
+    dataset_dir: Path = REPO_ROOT / "dataset"
     llm_fallback_models: tuple[str, ...] = ()
 
 
@@ -92,5 +94,6 @@ def get_settings(offline: bool | None = None) -> Settings:
         cache_dir=cache_dir,
         usage_ledger_path=usage_ledger_path,
         traces_dir=traces_dir,
+        dataset_dir=resolve_dataset_dir(),
         llm_fallback_models=fallback_models,
     )

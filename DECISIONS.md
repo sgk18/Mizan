@@ -68,3 +68,8 @@
   2. Updated `planner.md` to call `submit_plan` directly (since `submit_plan` already validates hard constraints and returns errors).
   3. Added `--rerun-degraded` to `code/main.py` so previously quota-degraded rows (`case_59`–`case_62`) are replaced cleanly on `--resume`.
 - **Measured Effect**: `case_59`–`case_62` re-ran `4/4` `degraded=False, valid=True` in `30s` at `$0.0075` total (`$0.001875/case`, `~45%` fewer input tokens than `gemini-3.5-flash-lite`). `21/21` agent tests pass.
+
+## D412: Free-Tier Gemini Quota Ceiling Exhausted Across All Working Models
+- **Context**: Batch 1 reached `140/500` rows in `output.csv` (`91` clean non-degraded + `49` degraded: `8` pre-quota + `41` quota-exhausted). Inspecting `usage.jsonl` confirmed per-project/per-model Free Tier RPD limits: `gemini-3.5-flash` (22 calls / 20 RPD), `gemini-3.5-flash-lite` (498 calls / 500 RPD), `gemini-3.1-flash-lite` + `gemini-3.1-flash-lite-preview` (491 calls combined / 500 RPD), `gemini-3-flash-preview` (21 calls / 20 RPD), `gemini-3.7-flash` (17 calls / 20 RPD).
+- **Measured**: `91/99` (`91.9%`) pre-quota cases succeeded (`degraded=False, valid=True`); the remaining `41` cases (`case_165`–`case_215`) hit `"All candidate models exhausted daily quota"`.
+- **Blocker**: All Free Tier Gemini models on this API key/project are now exhausted (`~1,800` requests still needed for the remaining `409` degraded/unrun cases). Even after `gemini-3.5-flash-lite` resets around `13:30 IST`, 500 RPD covers only `~100` cases. Needs either a billed Gemini API key, another Google Cloud project's Gemini API key, Pair credentials, or authorization to use `OPENAI_API_KEY`.

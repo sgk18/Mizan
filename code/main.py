@@ -241,7 +241,7 @@ def _is_degraded_row(cid: str, row: OutputRow, traces_dir: Path) -> bool:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = get_settings(offline=True if args.offline else None)
-    dataset_dir = resolve_dataset_dir()
+    dataset_dir = settings.dataset_dir
     output_path = Path(args.output) if args.output else (REPO_ROOT / "output.csv")
 
     requests, all_requests, input_path = _select_requests(args, dataset_dir)

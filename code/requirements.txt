@@ -6,3 +6,4 @@ python-dotenv>=1.0
 pillow>=10.0
 opencv-python>=4.9
 pytest>=8.0
+hypothesis>=6.0

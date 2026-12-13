@@ -45,6 +45,8 @@ def _is_daily_quota_error(exc: Exception) -> bool:
         or "generaterequestsperday" in lowered
         or "per day" in lowered
         or "requests per day" in lowered
+        or "credit_balance_exhausted" in lowered
+        or "insufficient_quota" in lowered
     )
 
 
