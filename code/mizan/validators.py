@@ -17,12 +17,14 @@ from pydantic import ValidationError
 from mizan.schemas import (
     AllocationLine,
     ComparisonEntry,
+    ConstraintSpec,
     CreativeRecommendation,
     DecisionMetricEntry,
     EvidenceRef,
     OptionStats,
     Plan,
     Snapshot,
+    SolverResult,
 )
 
 
@@ -342,8 +344,18 @@ def _check_comparisons(
     plan: Plan,
     snapshot: Snapshot,
     errors: list[str],
+    *,
+    solver_res: SolverResult | None = None,
+    spec: ConstraintSpec | None = None,
+    dataset_dir: str | Path | None = None,
 ) -> None:
+    from mizan.analysis.test_design import design_proposed_test, validate_test_design_arithmetic
+
     valid_comp_ids = {ab.comparison_id for ab in snapshot.ab_tests}
+    used_solver = solver_res or SolverResult(
+        allocations=list(plan.allocations),
+        unallocated_budget_usd=float(plan.unallocated_budget_usd),
+    )
     for idx, comp in enumerate(plan.comparisons):
         if comp.status == "analyzed":
             if not comp.comparison_id or comp.comparison_id not in valid_comp_ids:
@@ -367,6 +379,18 @@ def _check_comparisons(
                     errors.append(
                         f"comparisons[{idx}] fits_budget={comp.fits_budget!r} contradicts estimated_cost_usd=${comp.estimated_cost_usd:.2f} vs available=${avail:.2f}."
                     )
+            if spec is not None or "two-proportion" in (comp.decision_rule or "").lower():
+                design = design_proposed_test(comp, snapshot, used_solver, spec, dataset_dir=dataset_dir)
+                errors.extend(
+                    validate_test_design_arithmetic(
+                        comp,
+                        design,
+                        snapshot,
+                        used_solver,
+                        spec,
+                        enforce_explicit_pricing_rule=(spec is not None),
+                    )
+                )
 
 
 def check(
@@ -374,6 +398,8 @@ def check(
     snapshot: Snapshot,
     *,
     strict_rationale_ids: bool = False,
+    spec: ConstraintSpec | None = None,
+    dataset_dir: str | Path | None = None,
 ) -> ValidationResult:
     """Run all hard-constraint checks on a Plan against its Snapshot."""
     errors: list[str] = []
@@ -507,8 +533,19 @@ def check(
                     f"Scope {scope_id} total allocation ${scope_total:.2f} exceeds scope_max_usd ${cap:.2f}."
                 )
 
+    solver_res = SolverResult(
+        allocations=list(plan.allocations),
+        unallocated_budget_usd=float(plan.unallocated_budget_usd),
+    )
     _check_decision_metrics(plan, snapshot, option_map, peer_map, errors)
-    _check_comparisons(plan, snapshot, errors)
+    _check_comparisons(
+        plan,
+        snapshot,
+        errors,
+        solver_res=solver_res,
+        spec=spec,
+        dataset_dir=dataset_dir,
+    )
 
     if (plan.allocations or plan.decision_metrics) and not plan.evidence_refs:
         errors.append(
@@ -540,6 +577,15 @@ def check(
         errors=errors,
         warnings=warnings,
     )
+
+    if "what would change this plan:" in (plan.rationale or "").lower():
+        from mizan.analysis.counterfactual import (
+            analyze_counterfactuals,
+            validate_counterfactual_rationale,
+        )
+
+        cfs = analyze_counterfactuals(snapshot, spec=spec, solver_result=solver_res)
+        errors.extend(validate_counterfactual_rationale(plan.rationale, cfs))
 
     return ValidationResult(ok=len(errors) == 0, errors=errors, warnings=warnings)
 

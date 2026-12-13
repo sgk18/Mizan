@@ -237,6 +237,9 @@ def describe_asset(
         cached_desc = _apply_injection_checks(cached_desc)
         return cached_desc, True
 
+    if os.environ.get("MIZAN_CREATIVE_CACHE_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        raise OfflineCacheMissError(f"Creative cache miss under MIZAN_CREATIVE_CACHE_ONLY for {rel_path}")
+
     frames_dir = get_frames_cache_dir(cfg.cache_dir)
     visuals = prepare_asset_visuals(full_path, out_dir=frames_dir)
     media_type: str = visuals["media_type"]
@@ -571,6 +574,8 @@ def inspect_creative(
     window_ms: dict[str, int] | None = None
 
     if (start_ms is not None or end_ms is not None) and rel_paths:
+        if os.environ.get("MIZAN_CREATIVE_CACHE_ONLY", "").strip().lower() in ("1", "true", "yes"):
+            raise OfflineCacheMissError(f"Windowed creative VLM call blocked under MIZAN_CREATIVE_CACHE_ONLY for {ad_id}")
         win_start = 0 if start_ms is None else int(start_ms)
         win_end = (win_start + 5000) if end_ms is None else int(end_ms)
         target_rel = next((p for p in rel_paths if is_video_path(p)), rel_paths[0])

@@ -865,8 +865,20 @@ class ToolRuntime:
         if err or draft is None or self.last_solver_result is None:
             return {"ok": False, "errors": [err or "Failed to prepare draft."], "warnings": []}
 
-        plan = assemble_plan(draft, self.snapshot, self.last_solver_result)
-        res = validators.check(plan, self.snapshot, strict_rationale_ids=False)
+        plan = assemble_plan(
+            draft,
+            self.snapshot,
+            self.last_solver_result,
+            dataset_dir=self.dataset_dir,
+            include_analytics=False,
+        )
+        res = validators.check(
+            plan,
+            self.snapshot,
+            strict_rationale_ids=False,
+            spec=draft.constraints,
+            dataset_dir=self.dataset_dir,
+        )
         return {
             "ok": res.ok,
             "errors": res.errors,
@@ -883,8 +895,20 @@ class ToolRuntime:
         if err or draft is None or self.last_solver_result is None:
             return {"accepted": False, "errors": [err or "Failed to prepare draft."], "warnings": []}
 
-        plan = assemble_plan(draft, self.snapshot, self.last_solver_result)
-        res = validators.check(plan, self.snapshot, strict_rationale_ids=False)
+        plan = assemble_plan(
+            draft,
+            self.snapshot,
+            self.last_solver_result,
+            dataset_dir=self.dataset_dir,
+            include_analytics=False,
+        )
+        res = validators.check(
+            plan,
+            self.snapshot,
+            strict_rationale_ids=False,
+            spec=draft.constraints,
+            dataset_dir=self.dataset_dir,
+        )
         if not res.ok:
             return {"accepted": False, "errors": res.errors, "warnings": res.warnings}
 

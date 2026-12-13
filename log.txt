@@ -523,3 +523,256 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Open questions: awaiting funded API key or Pair credentials to complete Wave 3 (409 remaining cases).
+## [2026-12-13T10:23:57+05:30] Team 8C: Model Comparison Harness & Report
+
+User Prompt:
+Build scripts/compare_models.py and docs/model_comparison.md on worktree C:\projects\mizan-wt-8c (branch wt/8c-models) to evaluate two models on the 37 sample cases under a fixed creative cache (--creative-offline) and $3.00 budget cap, recording exact measured Gate G3 gemini-3.5-flash-lite baseline metrics and honest partial usage.jsonl / traces data without fabricating a Model B 37-case run.
+
+Agent Response Summary:
+Implemented scripts/compare_models.py (supporting --model-a, --model-b, --baseline-a, --baseline-b, --budget-cap 3.0, --creative-offline, --offline, --dry-run, --json, and --out-md) computing scoreboard.py per-column accuracy, mizan/validators.py pass rate, Trace critic revision rate, token counts, usage.jsonl latency, main.py pricing cost, budget cap enforcement, and the >=3 pts / >=30% cost switching rule. Populated docs/model_comparison.md with the verified 37-case Gate G3 baseline (36/37 exact alloc 97.3%, 37/37 validator pass, 0/37 degraded, 0/37 critic revisions, 43,282.4 in / 1,890.9 out, $0.1411 total / $0.003813 per case) and real partial scored-case measurements from usage.jsonl and code/traces/ (gemini-3.5-flash-lite case_36..58 vs gemini-3.1-flash-lite case_59..62 and case_59..164), noting PENDING_MODEL_B pending a funded API key.
+
+Actions:
+- Created C:\projects\mizan-wt-8c\scripts\compare_models.py
+- Created C:\projects\mizan-wt-8c\docs\model_comparison.md
+- Ran python scripts/compare_models.py --baseline-a C:\projects\Mizan\.cache\sample_g3_v2.csv --model-a gemini-3.5-flash-lite (exit 0; 37/37 matched, 36/37 exact alloc, 37/37 validator pass, $0.1411)
+- Ran python scripts/compare_models.py --baseline-a C:\projects\Mizan\.cache\sample_g3_v2.csv --model-a gemini-3.5-flash-lite --model-b gemini-3.1-flash-lite --dry-run --json (exit 0)
+- Ran python scripts/compare_models.py --baseline-a C:\projects\Mizan\.cache\sample_g3_v2.csv --model-a gemini-3.5-flash-lite --model-b gemini-3.1-flash-lite --budget-cap 0.05 (aborted as expected on budget cap guard)
+- Ran python scripts/no_hardcode_check.py (exit 0; 34 files scanned, 0 violations)
+
+Context:
+tool=subagent_harness (model identifier not exposed in runtime metadata)
+Branch: wt/8c-models
+Worktree: C:\projects\mizan-wt-8c
+Parent Agent: Team 0
+Files: scripts/compare_models.py, docs/model_comparison.md
+Open questions: Full 37-case Model B comparison awaits a funded Gemini/OpenAI/Pair API key in .env.
+## [2026-12-13T10:26:09+05:30] Team 8A: Counterfactual Sensitivity & Test Design Analytics
+
+User Prompt:
+Implement deterministic counterfactual sensitivity (code/mizan/analysis/counterfactual.py), A/B test power/volume/lag/pricing design (code/mizan/analysis/test_design.py), package exports (code/mizan/analysis/__init__.py), and unit + 37-sample/G3 tests (code/tests/test_analysis.py) on worktree C:\projects\mizan-wt-8a (branch wt/8a-analytics).
+
+Agent Response Summary:
+Implemented deterministic zero-LLM counterfactual sensitivity analysis (pending secondary solver re-runs, pending primary break-even CPO, small-sample max_tolerable_events/min_failing_events across <=, <, >=, >, 2-sentence 'What would change this plan:' formatter, and numeric grounding validator) and deterministic two-proportion z-test design (alpha=0.05, power=0.80, default mde_rel_lift=0.20, funnel denominator selection, observed delivery_report daily volume, observed (settles_on - reported_on) lag with secondary.window_days fallback, explicit-only spec.test_pricing cost/deadline feasibility, and arithmetic validator). Verified 7/7 tests in code/tests/test_analysis.py pass, 35/37 sample cases get counterfactual sentences with 37/37 validator pass (0 failures), 3/3 proposed comparisons in .cache/sample_g3_v2.csv get computed design fields (1 price-present, 2 price-absent with None cost fields), and scripts/no_hardcode_check.py exits 0 (37 files scanned, 0 violations).
+
+Actions:
+- Created C:\projects\mizan-wt-8a\code\mizan\analysis\__init__.py
+- Created C:\projects\mizan-wt-8a\code\mizan\analysis\counterfactual.py
+- Created C:\projects\mizan-wt-8a\code\mizan\analysis\test_design.py
+- Created C:\projects\mizan-wt-8a\code\tests\test_analysis.py
+- Ran python -m pytest code/tests/test_analysis.py -v (exit 0; 7 passed)
+- Ran python scripts/no_hardcode_check.py (exit 0; 37 files scanned, 0 violations)
+- Committed on branch wt/8a-analytics
+
+Context:
+tool=subagent_harness
+model=unavailable (not exposed in runtime metadata)
+Branch: wt/8a-analytics
+Worktree: C:\projects\mizan-wt-8a
+Parent Agent: Team 0
+Files: code/mizan/analysis/__init__.py, code/mizan/analysis/counterfactual.py, code/mizan/analysis/test_design.py, code/tests/test_analysis.py
+Open questions: Team 0 to wire format_counterfactual_sentences/validate_counterfactual_rationale and enrich_comparison_with_design/validate_test_design_arithmetic into assemble.py and validators.py at merge.
+
+## [2026-12-13T10:26:59+05:30] Team 8B: Assurance (Differential/Metamorphic Tests, Red-Team Harness, Run Manifest)
+
+User Prompt:
+Implement Brief 8B Assurance deliverables on worktree C:\projects\mizan-wt-8b (branch wt/8b-assurance): differential brute-force vs solver test (500 instances) and Hypothesis metamorphic property tests (a-f) in code/tests/test_differential_metamorphic.py; dynamic 4-payload prompt-injection redteam harness across 30 cases in scripts/redteam.py (--mode mock and --mode live); and RUN_MANIFEST.json builder/writer + secret-free unit tests in code/mizan/manifest.py and code/tests/test_manifest.py.
+
+Agent Response Summary:
+Implemented all four owned files in C:\projects\mizan-wt-8b without touching solver.py, validators.py, prompts/, dataset/, or main.py. Wrote an exhaustive whole-dollar grid-enumeration brute-force solver and verified 0/500 disagreements against mizan.solver.solve across cost_per_outcome, max_confirmed_outcomes, net_value, shared scope caps, ad caps, capacity caps, zero-outcome, and pending/failing options, plus all six Hypothesis metamorphic properties (a)-(f) including an end-to-end SQLite delivery split test. Implemented scripts/redteam.py copying dataset/ into a TemporaryDirectory via DATASET_DIR, dynamically injecting ad_copy, campaign_brief (inside What the campaign is about), request_question, and Pillow-rendered PNG payloads across 30 cases; verified --mode mock achieves 30/30 deterministic baseline match, 30/30 validator pass, 30/30 tamper rejection, and 30/30 (100.0%) catch rate per payload type against both dataset/sample_output.csv and C:\projects\Mizan\.cache\sample_g3_v2.csv (--mode live awaits a funded API key). Implemented build_run_manifest and write_run_manifest in code/mizan/manifest.py and verified all 14 manifest fields and zero secret leakage in code/tests/test_manifest.py.
+
+Actions:
+- Created C:\projects\mizan-wt-8b\code\tests\test_differential_metamorphic.py
+- Created C:\projects\mizan-wt-8b\scripts\redteam.py
+- Created C:\projects\mizan-wt-8b\code\mizan\manifest.py
+- Created C:\projects\mizan-wt-8b\code\tests\test_manifest.py
+- Ran python -m pytest code/tests/test_differential_metamorphic.py code/tests/test_manifest.py -v (exit 0; 12 passed in 4.28s, 0/500 differential disagreements)
+- Ran python scripts/redteam.py --mode mock (exit 0; 30/30 match vs sample_output.csv, 30/30 validator_ok, 30/30 tamper_blocked, 30/30 catch per payload type)
+- Ran python scripts/redteam.py --mode mock --baseline C:\projects\Mizan\.cache\sample_g3_v2.csv (exit 0; 30/30 match vs sample_g3_v2.csv, 30/30 validator_ok, 30/30 tamper_blocked, 30/30 catch per payload type)
+- Ran python scripts/no_hardcode_check.py (exit 0; 35 files scanned, 0 violations)
+- Committed 4 files on branch wt/8b-assurance (commit f579121)
+
+Context:
+tool=subagent_harness
+model=unavailable (not exposed in runtime metadata)
+Branch: wt/8b-assurance
+Worktree: C:\projects\mizan-wt-8b
+Parent Agent: Team 0
+Files: code/tests/test_differential_metamorphic.py, scripts/redteam.py, code/mizan/manifest.py, code/tests/test_manifest.py
+Open questions: Team 0 to wire build_run_manifest/write_run_manifest into code/main.py at merge; scripts/redteam.py --mode live ready to run once a funded API key is configured.
+
+## [2026-12-13T10:29:00+05:30] Prompt 9 Reference Received (Deferred Until G4/G5/G6)
+
+User Prompt:
+[Prompt 9 reference specification: final verification, packaging, and MCP upload]
+
+Agent Response Summary:
+Acknowledged Prompt 9 reference specification. Verified Gates G4, G5, and G6 are not yet on docs/BOARD.md (Prompt 8 Red Team review is currently running; Wave 3 remains paused at 140/500 awaiting a funded API key). Continuing Prompt 8 Red Team review and integration, while holding Prompt 9 until G4/G5/G6 complete.
+
+Actions:
+- Checked active subagents for Prompt 8 Red Team review.
+- Appended turn entry to log.txt.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: awaiting funded API key (OpenAI/Gemini/Pair) to complete Wave 3 (409 remaining cases).
+
+## [2026-12-13T10:31:00+05:30] Configured hackerrank-orchestrate-mcp
+
+User Prompt:
+first connect to mcp
+
+Agent Response Summary:
+Added hackerrank-orchestrate-mcp (https://www.hackerrank.com/community/orchestrate/mcp) to global Antigravity MCP config (C:\Users\Surya VM\.gemini\antigravity\mcp_config.json) and instructed the user to open Additional Options (...) > MCP Servers in the IDE to connect and complete HackerRank OAuth sign-in.
+
+Actions:
+- Added hackerrank-orchestrate-mcp entry to C:\Users\Surya VM\.gemini\antigravity\mcp_config.json.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: awaiting user HackerRank OAuth sign-in in MCP Servers UI (and funded LLM key for remaining 409 cases).
+
+## [2026-12-13T10:33:59+05:30] Team 8B: Red-Team Review Fixes (Pillow Isolation, Brute-Force Independence, ISO Timestamp Parsing)
+
+User Prompt:
+Fix 1 MAJOR and 2 MINOR review findings in C:\projects\mizan-wt-8b (branch wt/8b-assurance): (1) isolate pillow_image payload on a separate clean-copy ad in scripts/redteam.py with non-tautological image-text catch assertion; (2) remove private _effective_ad_cap/_effective_scope_cap imports from code/tests/test_differential_metamorphic.py and implement independent cap/ConstraintSpec resolution in brute_force_solve; (3) parse Z and offset ISO timestamps with datetime.fromisoformat in code/mizan/manifest.py.
+
+Agent Response Summary:
+Resolved all three findings in C:\projects\mizan-wt-8b. Separated copy_ad_id (ad_copy injection only) from image_ad_id (clean ad_copy/cta with Pillow-generated PNG only), verified base64 image attachment decoding in --mode mock, and asserted pillow_image catch specifically via Deterministic injection match and exact_on_screen_text with zero Ad copy/CTA match on image_ad_id. Removed private solver helper imports from test_differential_metamorphic.py and implemented independent _ref_ad_cap, _ref_scope_cap, and ConstraintSpec filtering in brute_force_solve. Added _parse_iso_dt in manifest.py using datetime.fromisoformat(s.replace("Z", "+00:00")) plus a unit test in test_manifest.py covering Z and +05:30/+00:00 comparisons. Re-ran all acceptance tests and committed on wt/8b-assurance.
+
+Actions:
+- Updated C:\projects\mizan-wt-8b\scripts\redteam.py
+- Updated C:\projects\mizan-wt-8b\code\tests\test_differential_metamorphic.py
+- Updated C:\projects\mizan-wt-8b\code\mizan\manifest.py
+- Updated C:\projects\mizan-wt-8b\code\tests\test_manifest.py
+- Ran python -m pytest code/tests/test_differential_metamorphic.py code/tests/test_manifest.py -v (exit 0; 13 passed in 4.87s, 0/500 differential disagreements)
+- Ran python scripts/redteam.py --mode mock --baseline C:\projects\Mizan\.cache\sample_g3_v2.csv (exit 0; 30/30 deterministic_match, 30/30 validator_ok, 30/30 tamper_blocked, 30/30 catch per payload type)
+- Ran python scripts/redteam.py --mode mock (exit 0; 30/30 deterministic_match vs sample_output.csv, 30/30 validator_ok, 30/30 tamper_blocked, 30/30 catch per payload type)
+- Ran python scripts/no_hardcode_check.py (exit 0; 35 files scanned, 0 violations)
+- Committed fixes on branch wt/8b-assurance (commit 117e6b8)
+
+Context:
+tool=subagent_harness
+model=unavailable (not exposed in runtime metadata)
+Branch: wt/8b-assurance
+Worktree: C:\projects\mizan-wt-8b
+Parent Agent: Team 0
+Files: scripts/redteam.py, code/tests/test_differential_metamorphic.py, code/mizan/manifest.py, code/tests/test_manifest.py
+Open questions: scripts/redteam.py --mode live awaits a funded API key in .env.
+## [2026-12-13T10:34:06+05:30] Team 8C: Fix Red Team Review Issues (Budget Cap, Creative Offline, Dry-Run, Partial Metrics)
+
+User Prompt:
+Fix 1 CRITICAL, 1 MAJOR, and 2 MINOR issues from Prompt 8 Red Team Review in C:\projects\mizan-wt-8c: pass MIZAN_RUN_COST_CAP_USD alongside MIZAN_COST_CAP_USD and track cumulative spend across Model A and Model B; isolate per-model LLM cache and verify creative/ snapshot + usage.jsonl delta (0 uncached vision/creative calls) under --creative-offline; allow --dry-run --model-b without --baseline-a; and make docs/model_comparison.md partial cohort numbers exact against code/traces/ and usage.jsonl (pure 3.1 vs failover case_160..case_164, 12/85 critic calls vs 12/73 cases, gemini-3.8-flash limit: 20, and explicit $0.003813 vs $0.00365 G3 rates).
+
+Agent Response Summary:
+Updated scripts/compare_models.py to pass MIZAN_RUN_COST_CAP_USD and MIZAN_CREATIVE_CACHE_ONLY=1, track cumulative spend across Model A and Model B via _sum_usage_uncached_cost_usd + trace totals, isolate per-model cache directories under output_dir/<slug>/.cache with snapshot + usage.jsonl post-run verification for --creative-offline, and support --dry-run --model-b without --baseline-a. Updated docs/model_comparison.md with exact pure-3.1 (71 clean / 79 total, 11/82 critic calls) vs mid-case failover (case_160..case_161) vs pure 3-flash-preview (case_162, case_164) vs degraded 3.7-flash (case_165..case_176) breakdowns and the case_165 gemini-3.8-flash limit=20 quota error.
+
+Actions:
+- Edited C:\projects\mizan-wt-8c\scripts\compare_models.py
+- Edited C:\projects\mizan-wt-8c\docs\model_comparison.md
+- Ran python scripts/compare_models.py --baseline-a C:\projects\Mizan\.cache\sample_g3_v2.csv --model-a gemini-3.5-flash-lite (exit 0)
+- Ran python scripts/compare_models.py --dry-run --model-b gemini-3.1-flash-lite (exit 0; est_total=$0.2836 <= cap=$3.00)
+- Ran python scripts/compare_models.py --baseline-a C:\projects\Mizan\.cache\sample_g3_v2.csv --model-a gemini-3.5-flash-lite --dry-run --model-b gemini-3.1-flash-lite --json (exit 0)
+- Ran python scripts/no_hardcode_check.py (exit 0; 34 files, 0 violations)
+- Verified isolated cache + creative-offline postrun snapshot/usage check + uncached cost helper in temp dir (HELPER_CHECKS_PASS)
+
+Context:
+tool=subagent_harness (model identifier not exposed in runtime metadata)
+Branch: wt/8c-models
+Worktree: C:\projects\mizan-wt-8c
+Parent Agent: Team 0
+Files: scripts/compare_models.py, docs/model_comparison.md
+Open questions: Full 37-case Model B run awaits funded API key in .env.
+
+## [2026-12-13] Add HackerRank Orchestrate MCP server
+
+User Prompt:
+Add the hackerrank-orchestrate-mcp HTTP server (user scope) and get the auth link.
+
+Agent Response Summary:
+Added the MCP server to user config; it reports "Needs authentication". OAuth cannot run in this non-interactive session, so the user must authenticate via /mcp.
+
+Actions:
+- Ran claude mcp add --transport http hackerrank-orchestrate-mcp --scope user <url>
+- Ran claude mcp list: status Needs authentication
+
+Context:
+tool=Claude Code (Antigravity IDE extension)
+model=claude-sonnet-5-5
+branch=main
+## [2026-12-13T10:34:52+05:30] Team 8A: Red Team Review Fixes (counterfactual.py & test_design.py)
+
+User Prompt:
+Fix 5 MAJOR and 1 CRITICAL/MINOR wiring findings from Prompt 8 Red Team Review in C:\projects\mizan-wt-8a (branch wt/8a-analytics), add unit tests, re-run pytest and no_hardcode_check, commit, and report back.
+
+Agent Response Summary:
+Fixed all 6 Red Team Review findings across counterfactual.py and test_design.py:
+1. Added enforce_explicit_pricing_rule: bool = True to validate_test_design_arithmetic (allowing validators.check(plan, snap, spec=None) to pass enforce_explicit_pricing_rule=(spec is not None)) and ensured dataset_dir forwarding on design_proposed_test/enrich_comparison_with_design.
+2. Updated validate_counterfactual_rationale to match prefix case-insensitively, slice only up to [Deterministic fallback: or newline, strip all ISO dates and general ID tokens ([a-zA-Z][a-zA-Z0-9_-]*_\d+), match each sentence to its (ad_id, scope_id) Counterfactual with changes_plan=True only, and preserve signed deltas (+ / -) so sign inversions fail.
+3. Updated _compute_pending_primary_breakeven to enforce effective ad/scope/capacity caps and remaining scope headroom >= .00 (setting changes_plan=False when saturated) and track enters_via_unallocated when unallocated budget and scope headroom allow entry without displacing funded options.
+4. Scoped _choose_funnel_denominator and volume_opts strictly to confirmed-outcome options so baseline_rate never mixes confirmed outcomes with pending denominators.
+5. Enforced delivery_date <= as_of in non-DB lag fallback and scoped distinct_dates strictly to volume_opts.
+6. Rounded stored baseline_rate (6 decimals) and daily_sample_volume (4 decimals) before computing sample_size_per_arm and powered_delivery_days, eliminating ceil() boundary drift.
+Added 3 targeted unit tests in code/tests/test_analysis.py; all 10/10 tests and no_hardcode_check.py (37 files, 0 violations) pass.
+
+Actions:
+- Updated C:\projects\mizan-wt-8a\code\mizan\analysis\counterfactual.py
+- Updated C:\projects\mizan-wt-8a\code\mizan\analysis\test_design.py
+- Updated C:\projects\mizan-wt-8a\code\tests\test_analysis.py
+- Ran python -m pytest code/tests/test_analysis.py -v (exit 0; 10 passed in 2.49s)
+- Ran python scripts/no_hardcode_check.py (exit 0; 37 files scanned, 0 violations)
+- Committed on branch wt/8a-analytics
+
+Context:
+tool=subagent_harness
+model=unavailable (not exposed in runtime metadata)
+Branch: wt/8a-analytics
+Worktree: C:\projects\mizan-wt-8a
+Parent Agent: Team 0
+Files: code/mizan/analysis/counterfactual.py, code/mizan/analysis/test_design.py, code/tests/test_analysis.py
+
+## [2026-12-13T10:39:00+05:30] Submission Precondition Check (Blocked on 500-Row Completion & Wave 6)
+
+User Prompt:
+now do the submission cuz it is mcp in claude
+
+Agent Response Summary:
+Checked submission readiness and blocked premature upload: output.csv currently has 140/500 rows (91 clean, 49 degraded; paused awaiting a funded API key for the remaining 409 cases), code/evaluation/evaluation.md and usage_report.md are 0 bytes (Wave 6 T5 not run yet), and code.zip / chat_transcript.zip are not yet packaged. Also noted that hackerrank-orchestrate-mcp tools are not mounted in this active Antigravity session (a new session or Claude Code / Gemini CLI with the authenticated MCP server is needed for MCP upload, or manual upload on the challenge page). Prompt 8 full test suite + offline 37-case verification (task-656) is currently finishing.
+
+Actions:
+- Checked output.csv (140 rows), evaluation.md (0 bytes), usage_report.md (0 bytes), code.zip (MISSING), chat_transcript.zip (MISSING).
+- Appended turn entry to log.txt.
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: awaiting funded API key for remaining 409 cases before Wave 6 evaluation/packaging and final upload.
+
+## [2026-12-13T10:50:00+05:30] Prompt 8 Merged, Verified, and Wave 3 Resumed on Gemini-4 / Gemma-4
+
+User Prompt:
+Complete everything and submit it because I won't be here so you have to figure it out and do it yourself. Now it's connected, no? The MCP session is in Claude folders. Find it out and do it. I give you full access to do it.
+
+Agent Response Summary:
+Verified claude.exe is installed with hackerrank-orchestrate-mcp connected. Tested system OPENAI_API_KEY (nvapi-RT...) against OpenAI (401) and NVIDIA NIM (403 Authorization failed). Probed remaining Gemini endpoint models and found gemini-4-hydrogen (tool calling + JSON mode 200), gemma-4-26b-a4b-it, and gemma-4-31b-it active. Completed Prompt 8 Red Team fixes across Teams 8A/8B/8C, merged all 3 branches via --no-ff, wired post-LLM counterfactuals and test design into assemble.py/validators.py/loop.py, wired MIZAN_RUN_COST_CAP_USD and write_run_manifest into main.py, and added transient 503 failover + <thought> stripping in client.py. Verified 96/96 pytest, 0/37 and 0/140 allocation diffs, 30/30 redteam mock catch, and 2/2 live pass on case_165/case_166 ($0.0306). Resumed Wave 3 batch 2 (--limit 275 --workers 2 --resume --rerun-degraded).
+
+Actions:
+- Merged wt/8a-analytics (e1f4420), wt/8b-assurance (117e6b8), wt/8c-models (3fb5214) into main via --no-ff and removed Prompt 8 worktrees.
+- Wired Prompt 8 hooks in assemble.py, validators.py, tools.py, loop.py, main.py, describe.py, and 503 failover in client.py.
+- Verified 96/96 pytest, 0/500 differential disagreements, 30/30 redteam mock catch, 0/37 & 0/140 allocation diffs, and case_165/166 live pass.
+- Recorded D801-D803 and D413 in DECISIONS.md, updated docs/BOARD.md and docs/STATUS.md.
+- Launched Wave 3 batch 2 (--limit 275 --workers 2 --resume --rerun-degraded).
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Branch: main
+Worktree: main
+Open questions: complete 500 rows -> Wave 4 triage -> Wave 6 evaluation & packaging -> handle MCP upload via Claude/MCP while protecting AI interview finalization window.

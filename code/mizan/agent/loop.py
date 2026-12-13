@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from mizan import solver, validators
 from mizan.agent.assemble import (
     PlannerDraft,
+    apply_post_llm_analytics,
     assemble_plan,
     build_degraded_plan,
     plan_to_output_row,
@@ -104,8 +105,20 @@ def _try_direct_draft(
     if runtime.last_solver_result is None or runtime.last_spec != draft.constraints:
         runtime.last_spec = draft.constraints
         runtime.last_solver_result = solver.solve(snap, draft.constraints)
-    plan = assemble_plan(draft, snap, runtime.last_solver_result)
-    res = validators.check(plan, snap, strict_rationale_ids=False)
+    plan = assemble_plan(
+        draft,
+        snap,
+        runtime.last_solver_result,
+        dataset_dir=runtime.dataset_dir,
+        include_analytics=False,
+    )
+    res = validators.check(
+        plan,
+        snap,
+        strict_rationale_ids=False,
+        spec=draft.constraints,
+        dataset_dir=runtime.dataset_dir,
+    )
     if res.ok:
         runtime.submitted_draft = draft
         runtime.submitted_plan = plan
@@ -281,8 +294,20 @@ def run_case(
             if runtime.last_solver_result is None or runtime.last_spec != draft.constraints:
                 runtime.last_spec = draft.constraints
                 runtime.last_solver_result = solver.solve(snap, draft.constraints)
-            repaired_plan = assemble_plan(draft, snap, runtime.last_solver_result)
-            val_res = validators.check(repaired_plan, snap, strict_rationale_ids=False)
+            repaired_plan = assemble_plan(
+                draft,
+                snap,
+                runtime.last_solver_result,
+                dataset_dir=dataset_dir,
+                include_analytics=False,
+            )
+            val_res = validators.check(
+                repaired_plan,
+                snap,
+                strict_rationale_ids=False,
+                spec=draft.constraints,
+                dataset_dir=dataset_dir,
+            )
             if not val_res.ok:
                 raise RuntimeError(f"Final repaired plan failed validation: {val_res.errors}")
             runtime.submitted_draft = draft
@@ -321,6 +346,7 @@ def run_case(
                     reason,
                     spec=runtime.last_spec,
                     solver_result=runtime.last_solver_result,
+                    dataset_dir=dataset_dir,
                 )
                 trace.degraded = True
                 trace.degraded_reason = reason
@@ -369,6 +395,7 @@ def run_case(
                     reason,
                     spec=runtime.last_spec,
                     solver_result=runtime.last_solver_result,
+                    dataset_dir=dataset_dir,
                 )
                 trace.degraded = True
                 trace.degraded_reason = reason
@@ -391,16 +418,36 @@ def run_case(
             reason,
             spec=runtime.last_spec,
             solver_result=runtime.last_solver_result,
+            dataset_dir=dataset_dir,
         )
 
     assert final_plan is not None
-    final_val = validators.check(final_plan, snap, strict_rationale_ids=False)
+    if not final_plan.degraded:
+        final_plan = apply_post_llm_analytics(
+            final_plan,
+            snap,
+            spec=runtime.last_spec,
+            solver_result=runtime.last_solver_result,
+            dataset_dir=dataset_dir,
+        )
+    final_val = validators.check(
+        final_plan,
+        snap,
+        strict_rationale_ids=False,
+        spec=runtime.last_spec,
+        dataset_dir=dataset_dir,
+    )
     if not final_val.ok:
         reason = f"Post-check validation failed: {final_val.errors}"
         trace.degraded = True
         trace.degraded_reason = reason
-        final_plan = build_degraded_plan(snap, reason)
-        final_val = validators.check(final_plan, snap, strict_rationale_ids=False)
+        final_plan = build_degraded_plan(snap, reason, dataset_dir=dataset_dir)
+        final_val = validators.check(
+            final_plan,
+            snap,
+            strict_rationale_ids=False,
+            dataset_dir=dataset_dir,
+        )
 
     trace.finished_at = _now_iso()
     if write_trace:

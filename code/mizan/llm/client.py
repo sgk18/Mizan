@@ -37,6 +37,10 @@ class _DailyQuotaExhaustedError(RuntimeError):
     """Internal signal that a model hit its daily RPD quota and should fail over immediately."""
 
 
+class _TransientFallbackError(RuntimeError):
+    """Internal signal that a model stayed unavailable (503/5xx) after retries and should fail over for this call."""
+
+
 def _is_daily_quota_error(exc: Exception) -> bool:
     msg = str(exc)
     lowered = msg.lower()
@@ -232,6 +236,9 @@ class LLMClient:
                 with _EXHAUSTED_LOCK:
                     _EXHAUSTED_MODELS.add(cand)
                 continue
+            except _TransientFallbackError as exc:
+                last_err = exc
+                continue
         if resp_data is None:
             raise RuntimeError(f"All candidate models exhausted daily quota: {last_err}") from last_err
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -330,8 +337,12 @@ class LLMClient:
                 if status_code in (400, 401, 403, 404):
                     break
                 if status_code != 429 and attempt >= 3:
+                    if status_code in (500, 502, 503, 504):
+                        raise _TransientFallbackError(str(exc)) from exc
                     break
                 if attempt == max_attempts - 1:
+                    if status_code in (429, 500, 502, 503, 504):
+                        raise _TransientFallbackError(str(exc)) from exc
                     break
                 backoff = min(2 ** (attempt + 1), 30) if status_code == 429 else min(2 ** attempt, 8)
                 time.sleep(backoff)
@@ -436,7 +447,9 @@ class LLMClient:
 
 
 def _strip_json_fences(text: str) -> str:
-    stripped = text.strip()
+    import re
+
+    stripped = re.sub(r"<thought>.*?</thought>", "", text, flags=re.DOTALL).strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
         if lines and lines[0].startswith("```"):

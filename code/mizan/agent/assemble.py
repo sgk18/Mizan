@@ -13,6 +13,11 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from mizan import metrics, solver, validators
+from mizan.analysis import (
+    analyze_counterfactuals,
+    enrich_comparison_with_design,
+    format_counterfactual_sentences,
+)
 from mizan.creative.describe import wrap_untrusted_text
 from mizan.schemas import (
     ABComparisonRecord,
@@ -295,6 +300,56 @@ def _fallback_evidence_refs(snapshot: Snapshot, decision_metrics: list[DecisionM
     return _dedup_evidence_refs(refs)
 
 
+def apply_post_llm_analytics(
+    plan: Plan,
+    snapshot: Snapshot,
+    *,
+    spec: ConstraintSpec | None = None,
+    solver_result: SolverResult | None = None,
+    dataset_dir: str | Path | None = None,
+) -> Plan:
+    """Apply deterministic counterfactual rationale and test-design enrichments after LLM calls."""
+    used_spec = spec or ConstraintSpec()
+    used_solver = solver_result or SolverResult(
+        allocations=list(plan.allocations),
+        unallocated_budget_usd=float(plan.unallocated_budget_usd),
+    )
+
+    updated_comparisons: list[ComparisonEntry] = []
+    for comp in plan.comparisons:
+        if comp.status == "proposed":
+            updated_comparisons.append(
+                enrich_comparison_with_design(
+                    comp,
+                    snapshot,
+                    used_solver,
+                    used_spec,
+                    dataset_dir=dataset_dir,
+                )
+            )
+        else:
+            updated_comparisons.append(comp)
+
+    rationale = plan.rationale
+    if "what would change this plan:" not in (rationale or "").lower():
+        cfs = analyze_counterfactuals(snapshot, spec=used_spec, solver_result=used_solver)
+        cf_text = format_counterfactual_sentences(cfs, max_sentences=2)
+        if cf_text:
+            marker = " [Deterministic fallback:"
+            if marker in rationale:
+                head, tail = rationale.split(marker, 1)
+                rationale = f"{head.rstrip()} {cf_text}{marker}{tail}"
+            else:
+                rationale = f"{rationale.rstrip()} {cf_text}".strip()
+
+    return plan.model_copy(
+        update={
+            "comparisons": updated_comparisons,
+            "rationale": rationale,
+        }
+    )
+
+
 def assemble_plan(
     draft: PlannerDraft,
     snapshot: Snapshot,
@@ -302,6 +357,8 @@ def assemble_plan(
     *,
     degraded: bool = False,
     degraded_reason: Optional[str] = None,
+    dataset_dir: str | Path | None = None,
+    include_analytics: bool = True,
 ) -> Plan:
     """Merge PlannerDraft + deterministic SolverResult + Snapshot into a Plan."""
     decision_metrics = build_decision_metrics(snapshot, draft.constraints)
@@ -323,7 +380,7 @@ def assemble_plan(
     if not rationale:
         rationale = _build_degraded_rationale(snapshot, solver_result, "Empty planner rationale")
 
-    return Plan(
+    plan = Plan(
         case_id=snapshot.request.case_id,
         allocations=list(solver_result.allocations),
         unallocated_budget_usd=round(float(solver_result.unallocated_budget_usd), 2),
@@ -335,6 +392,15 @@ def assemble_plan(
         degraded=degraded,
         degraded_reason=degraded_reason,
     )
+    if include_analytics:
+        plan = apply_post_llm_analytics(
+            plan,
+            snapshot,
+            spec=draft.constraints,
+            solver_result=solver_result,
+            dataset_dir=dataset_dir,
+        )
+    return plan
 
 
 def _describe_pending_sensitivity(snapshot: Snapshot) -> str:
@@ -389,6 +455,8 @@ def build_degraded_plan(
     *,
     spec: ConstraintSpec | None = None,
     solver_result: SolverResult | None = None,
+    dataset_dir: str | Path | None = None,
+    include_analytics: bool = True,
 ) -> Plan:
     """Construct a deterministic, validator-passing fallback Plan."""
     used_spec = spec or ConstraintSpec()
@@ -407,7 +475,7 @@ def build_degraded_plan(
     ]
     evidence_refs = _fallback_evidence_refs(snapshot, decision_metrics)
     rationale = _build_degraded_rationale(snapshot, used_solver, reason)
-    return Plan(
+    plan = Plan(
         case_id=snapshot.request.case_id,
         allocations=list(used_solver.allocations),
         unallocated_budget_usd=round(float(used_solver.unallocated_budget_usd), 2),
@@ -419,6 +487,15 @@ def build_degraded_plan(
         degraded=True,
         degraded_reason=reason,
     )
+    if include_analytics:
+        plan = apply_post_llm_analytics(
+            plan,
+            snapshot,
+            spec=used_spec,
+            solver_result=used_solver,
+            dataset_dir=dataset_dir,
+        )
+    return plan
 
 
 def _dump_compact(items: list[dict[str, Any]]) -> str:

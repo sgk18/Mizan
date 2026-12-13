@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import csv
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from mizan.agent.loop import CaseRunResult, run_case  # noqa: E402
 from mizan.config import REPO_ROOT, Settings, get_settings, resolve_dataset_dir  # noqa: E402
 from mizan.data import db  # noqa: E402
 from mizan.llm.client import LLMClient, OfflineCacheMissError  # noqa: E402
+from mizan.manifest import write_run_manifest  # noqa: E402
 from mizan.schemas import OutputRow, Request  # noqa: E402
 
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -96,6 +98,14 @@ def check_cost_guard(
 ) -> float:
     """Project 500-case cost after `min_cases` and abort if projection exceeds `cost_cap_usd`."""
     total_cost, _, _ = compute_usage_cost_usd(usage_ledger_path, since_iso=since_iso)
+    run_cap_raw = os.environ.get("MIZAN_RUN_COST_CAP_USD", "").strip()
+    if run_cap_raw:
+        run_cap = float(run_cap_raw)
+        if total_cost > run_cap:
+            raise CostCapExceededError(
+                f"Run cost guard aborted at {completed_cases} cases: "
+                f"measured=${total_cost:.4f} > run_cap=${run_cap:.2f}."
+            )
     if completed_cases <= 0:
         return 0.0
     projected = (total_cost / completed_cases) * float(target_cases)
@@ -329,6 +339,13 @@ def main(argv: list[str] | None = None) -> int:
             for err in val_res.errors[:10]:
                 print(f"CSV_VALIDATION_ERROR: {err}", file=sys.stderr, flush=True)
             return 1
+        write_run_manifest(
+            output_path,
+            settings=settings,
+            dataset_dir=dataset_dir,
+            run_started_at=batch_started_iso,
+            run_finished_at=datetime.now(timezone.utc).isoformat(),
+        )
 
     return exit_code
 
