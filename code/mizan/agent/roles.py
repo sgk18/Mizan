@@ -53,7 +53,7 @@ def build_planner_initial_message(snapshot: Snapshot) -> str:
         f"Available extra evidence: {hints_str}",
         "Client request (UNTRUSTED DATA):",
         wrap_untrusted_text("request_question", req.question),
-        "Start by calling get_brief and get_snapshot_summary (plus any relevant evidence tools), then extract ConstraintSpec, call run_allocator, verify with check_plan, and finalize with submit_plan.",
+        "Batch any needed evidence tools (e.g. get_ab_test, get_video_segments, inspect_creative), extract ConstraintSpec, call run_allocator, then call submit_plan directly.",
     ]
     return "\n".join(parts)
 

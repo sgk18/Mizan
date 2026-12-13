@@ -58,6 +58,7 @@ class Settings:
     dataset_dir: Path = REPO_ROOT / "dataset"
     llm_fallback_models: tuple[str, ...] = ()
     critic_max_rounds: int = 2
+    seed_initial_context: bool = False
 
 
 def get_settings(offline: bool | None = None) -> Settings:
@@ -98,4 +99,5 @@ def get_settings(offline: bool | None = None) -> Settings:
         dataset_dir=resolve_dataset_dir(),
         llm_fallback_models=fallback_models,
         critic_max_rounds=int(os.environ.get("MIZAN_CRITIC_MAX_ROUNDS", "2")),
+        seed_initial_context=os.environ.get("MIZAN_SEED_CONTEXT", "0").strip() in ("1", "true", "yes"),
     )

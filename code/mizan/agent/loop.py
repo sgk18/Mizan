@@ -126,6 +126,46 @@ def _try_direct_draft(
     return None
 
 
+def _compact_tool_result_for_llm(fn_name: str, tool_result: dict[str, Any]) -> dict[str, Any]:
+    """Strip redundant text duplication before sending tool results to the LLM (full result stays in Trace)."""
+    if not isinstance(tool_result, dict) or "error" in tool_result:
+        return tool_result
+    if fn_name == "inspect_creative":
+        out = {k: v for k, v in tool_result.items() if k != "exact_copy_lines"}
+        obs_str = str(out.get("observations") or "")
+        if "On-screen text [" in obs_str and out.get("exact_on_screen_text"):
+            # Drop duplicated on-screen blocks inside observations since exact_on_screen_text already lists them.
+            kept_lines: list[str] = []
+            skip_block = False
+            for line in obs_str.splitlines():
+                if line.startswith("On-screen text ["):
+                    skip_block = True
+                    continue
+                if skip_block:
+                    if line.strip() == "</untrusted_data>":
+                        skip_block = False
+                    continue
+                kept_lines.append(line)
+            out["observations"] = "\n".join(kept_lines)
+        return out
+    if fn_name == "get_video_segments":
+        segs_out: list[dict[str, Any]] = []
+        for seg in tool_result.get("video_segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            compact_seg = {k: v for k, v in seg.items() if k != "overlapping_on_screen_text"}
+            scenes = seg.get("overlapping_scenes") or []
+            compact_seg["overlapping_scenes"] = [
+                {k: s.get(k) for k in ("start_ms", "end_ms", "what_is_shown") if k in s}
+                if isinstance(s, dict)
+                else s
+                for s in scenes[:3]
+            ]
+            segs_out.append(compact_seg)
+        return {"video_segments": segs_out}
+    return tool_result
+
+
 def _run_planner_turns(
     *,
     client: LLMClient,
@@ -136,8 +176,9 @@ def _run_planner_turns(
     messages: list[dict[str, Any]],
     max_turns: int,
     role_name: str,
+    initial_seen_calls: set[tuple[str, str]] | None = None,
 ) -> Plan | None:
-    seen_calls: set[tuple[str, str]] = set()
+    seen_calls: set[tuple[str, str]] = set(initial_seen_calls or ())
     for turn_idx in range(1, max_turns + 1):
         _check_token_budget(trace, settings.max_case_tokens)
         resp = client.chat(
@@ -209,11 +250,12 @@ def _run_planner_turns(
                         "result": tool_result,
                     }
                 )
+                llm_tool_payload = _compact_tool_result_for_llm(fn_name, tool_result)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.get("id", f"call_{turn_idx}_{fn_name}"),
-                        "content": json.dumps(tool_result, ensure_ascii=False),
+                        "content": json.dumps(llm_tool_payload, ensure_ascii=False),
                     }
                 )
             if runtime.submitted_plan is not None:
@@ -274,6 +316,35 @@ def run_case(
     try:
         planner_sys = load_planner_prompt()
         initial_user = build_planner_initial_message(snap)
+        initial_seen: set[tuple[str, str]] = set()
+        if getattr(cfg, "seed_initial_context", False):
+            brief_res = runtime.execute("get_brief", {})
+            snap_res = runtime.execute("get_snapshot_summary", {})
+            req_res = runtime.execute("get_request", {})
+            for t_name, t_res in (
+                ("get_brief", brief_res),
+                ("get_snapshot_summary", snap_res),
+                ("get_request", req_res),
+            ):
+                trace.steps.append(
+                    {
+                        "turn": 0,
+                        "role": "planner",
+                        "tool": t_name,
+                        "arguments": "{}",
+                        "ok": "error" not in t_res,
+                        "result": t_res,
+                    }
+                )
+                initial_seen.add((t_name, "{}"))
+            initial_user = (
+                f"{initial_user}\n\n"
+                f"Campaign Brief (UNTRUSTED DATA):\n{json.dumps(brief_res, ensure_ascii=False)}\n\n"
+                f"As-Of Snapshot Summary (<= {snap.request.as_of}):\n{snap_res.get('summary', '')}\n\n"
+                "Brief, request, and snapshot summary are ALREADY loaded above. "
+                "Do NOT call get_brief, get_request, or get_snapshot_summary. "
+                "Directly batch any needed extra tools (get_ab_test, get_video_segments, inspect_creative, language_check) or call run_allocator."
+            )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": planner_sys},
             {"role": "user", "content": initial_user},
@@ -288,6 +359,7 @@ def run_case(
             messages=messages,
             max_turns=MAX_TOOL_TURNS,
             role_name="planner",
+            initial_seen_calls=initial_seen,
         )
 
         # If max turns elapsed without submit_plan, attempt 1 structured JSON repair.
