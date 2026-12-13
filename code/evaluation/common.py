@@ -169,7 +169,7 @@ def row_dict_to_plan(
         return None, [f"[{cid}] Failed to parse output row into Plan: {exc}"]
 
     rationale = row.get("rationale") or ""
-    degraded = bool(trace.degraded) if trace is not None else (_DEGRADED_MARKER in rationale)
+    degraded = (bool(trace.degraded) if trace is not None else False) or (_DEGRADED_MARKER in rationale)
     degraded_reason = trace.degraded_reason if trace is not None else None
     if degraded and not degraded_reason and _DEGRADED_MARKER in rationale:
         degraded_reason = rationale.split(_DEGRADED_MARKER, 1)[1].rstrip("]").strip()

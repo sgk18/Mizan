@@ -58,9 +58,40 @@ def run_judge(
         "plan": {
             "allocations": [a.model_dump() for a in plan.allocations],
             "unallocated_budget_usd": plan.unallocated_budget_usd,
-            "creative_recommendations": [c.model_dump() for c in plan.creative_recommendations],
-            "comparisons": [c.model_dump() for c in plan.comparisons],
-            "evidence_refs": [e.model_dump() for e in plan.evidence_refs],
+            "creative_recommendations": [
+                {
+                    "ad_variant_id": c.ad_variant_id,
+                    "element": wrap_untrusted_text("creative_element", c.element),
+                    "proposed_change": wrap_untrusted_text("creative_proposed_change", c.proposed_change),
+                    "reference": wrap_untrusted_text("creative_reference", c.reference) if c.reference else None,
+                    "reason": wrap_untrusted_text("creative_reason", c.reason) if c.reason else None,
+                    "source_id": c.source_id,
+                }
+                for c in plan.creative_recommendations
+            ],
+            "comparisons": [
+                {
+                    "status": c.status,
+                    "comparison_id": c.comparison_id,
+                    "arms": [wrap_untrusted_text("comparison_arm", arm) for arm in c.arms],
+                    "varied": [wrap_untrusted_text("comparison_varied", v) for v in c.varied],
+                    "held_fixed": [wrap_untrusted_text("comparison_held_fixed", hf) for hf in c.held_fixed],
+                    "finding": wrap_untrusted_text("comparison_finding", c.finding) if c.finding else None,
+                    "decision_rule": wrap_untrusted_text("comparison_decision_rule", c.decision_rule) if c.decision_rule else None,
+                    "estimated_cost_usd": c.estimated_cost_usd,
+                    "available_for_test_usd": c.available_for_test_usd,
+                    "fits_budget": c.fits_budget,
+                    "fits_deadline": c.fits_deadline,
+                }
+                for c in plan.comparisons
+            ],
+            "evidence_refs": [
+                {
+                    "source_id": e.source_id,
+                    "detail": wrap_untrusted_text("evidence_detail", e.detail),
+                }
+                for e in plan.evidence_refs
+            ],
             "rationale": wrap_untrusted_text("plan_rationale", plan.rationale),
         },
         "trace_degraded": bool(trace.degraded) if trace is not None else plan.degraded,

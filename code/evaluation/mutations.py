@@ -881,6 +881,30 @@ def _build_mutations() -> list[tuple[str, str, str, str, Callable[[_FixtureBundl
 
     muts.append(("n1_creative_bad_timestamp", "creative_timestamp_ungrounded", "reasoning", "reasoning", _mut_n1))
 
+    # (o) Partial allocation on an indivisible option
+    def _mut_o1(b: _FixtureBundle) -> _FixtureBundle:
+        b.spec.indivisible_options = ["syn-ad-win"]
+        b.plan.allocations[0].allocation_usd = 30.0  # partial vs full quote 60
+        b.plan.unallocated_budget_usd = 80.0
+        return b
+
+    muts.append(("o1_indivisible_partial", "indivisible_partial_allocation", "hard_constraint", "decision", _mut_o1))
+
+    # (p) Missing proposed test cost/budget fields when test_pricing is specified
+    def _mut_p1(b: _FixtureBundle) -> _FixtureBundle:
+        b.plan.comparisons[1].estimated_cost_usd = None
+        b.plan.comparisons[1].fits_budget = None
+        return b
+
+    muts.append(("p1_proposed_missing_cost_fields", "proposed_test_cost_error", "reasoning", "reasoning", _mut_p1))
+
+    # (q) Hallucinated secondary.value on pending option
+    def _mut_q1(b: _FixtureBundle) -> _FixtureBundle:
+        b.plan.decision_metrics[2].secondary.value = 5.0  # expected None (pending)
+        return b
+
+    muts.append(("q1_pending_secondary_value", "wrong_decision_metric", "reasoning", "reasoning", _mut_q1))
+
     return muts
 
 

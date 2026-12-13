@@ -14,6 +14,7 @@ Verifies:
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -31,7 +32,7 @@ def _compute_plan_objective(
     snapshot: Snapshot,
     spec: ConstraintSpec | None,
 ) -> Optional[float]:
-    """Compute achieved objective value (total outcomes or net value) for funded allocations."""
+    """Compute achieved objective value matching solver.solve() for funded allocations."""
     req = snapshot.request
     opt_map = {(o.ad_id, o.scope_id): o for o in snapshot.options}
     used_spec = spec or ConstraintSpec()
@@ -43,16 +44,84 @@ def _compute_plan_objective(
         opt = opt_map.get((alloc.ad_variant_id, alloc.scope.scope_id))
         if opt is None or opt.spend_usd <= 0 or not opt.outcome.value or opt.outcome.value <= 0:
             return None
-        rate = float(opt.outcome.value) / float(opt.spend_usd)
+        hist_rate = float(opt.outcome.value) / float(opt.spend_usd)
+        is_indiv = solver._is_indivisible_option(opt, used_spec)
+
         if req.objective in ("cost_per_outcome", "max_confirmed_outcomes"):
-            total_obj += amt * rate
+            if is_indiv:
+                proj_outcomes = math.floor(amt * hist_rate + 1e-9)
+                if req.objective == "cost_per_outcome" and used_spec.max_selected_options == 1 and not used_spec.floor_projected_outcomes:
+                    total_obj += hist_rate
+                elif req.objective == "max_confirmed_outcomes" or used_spec.floor_projected_outcomes:
+                    total_obj += float(proj_outcomes)
+                else:
+                    total_obj += amt * hist_rate
+            else:
+                total_obj += amt * hist_rate
         elif req.objective == "net_value":
             ov = resolve_outcome_value_usd(opt, req, used_spec)
             if ov is None:
                 return None
             unit_net = float(ov) - float(req.incentive_cost_usd or 0.0)
-            total_obj += amt * (rate * unit_net - 1.0)
+            if is_indiv:
+                proj_outcomes = math.floor(amt * hist_rate + 1e-9)
+                total_obj += float(proj_outcomes) * unit_net - amt
+            else:
+                total_obj += amt * (hist_rate * unit_net - 1.0)
     return round(total_obj, 4)
+
+
+def _check_indivisible_quotes(
+    plan: Plan,
+    snapshot: Snapshot,
+    spec: ConstraintSpec | None,
+    option_map: dict[tuple[str, str], OptionStats],
+    scope_map: dict[str, object],
+    errors: list[str],
+) -> None:
+    """Reject partial allocations on indivisible options (must equal full required quote)."""
+    used_spec = spec or ConstraintSpec()
+    req = snapshot.request
+    budget_floor = max(0, math.floor(float(req.budget_usd) + 1e-9))
+
+    for alloc in plan.allocations:
+        amt = float(alloc.allocation_usd)
+        if amt <= 0:
+            continue
+        opt = option_map.get((alloc.ad_variant_id, alloc.scope.scope_id))
+        if opt is None:
+            continue
+        if not solver._is_indivisible_option(opt, used_spec):
+            continue
+
+        ad_cap = solver._effective_ad_cap(opt, used_spec)
+        scope_cap = solver._effective_scope_cap(opt.scope_id, scope_map, snapshot.options, used_spec)  # type: ignore[arg-type]
+        ub = budget_floor
+        if ad_cap is not None:
+            ub = min(ub, max(0, math.floor(float(ad_cap) + 1e-9)))
+        if scope_cap is not None:
+            ub = min(ub, max(0, math.floor(float(scope_cap) + 1e-9)))
+        if opt.caps.capacity_units is not None:
+            if opt.caps.capacity_units <= 0:
+                ub = 0
+            elif opt.outcome.value and opt.outcome.value > 0:
+                cap_exact = float(opt.caps.capacity_units) * (float(opt.spend_usd) / float(opt.outcome.value))
+                ub = min(ub, max(0, math.floor(cap_exact + 1e-9)))
+
+        raw_quote = (
+            float(ad_cap)
+            if ad_cap is not None
+            else (float(req.budget_usd) if used_spec.reserve_full_budget else float(ub))
+        )
+        q_int = round(raw_quote)
+        if abs(raw_quote - q_int) > 1e-6 or q_int <= 0 or q_int > ub:
+            errors.append(
+                f"Indivisible option ({opt.ad_id}, {opt.scope_id}) has infeasible quote ${raw_quote:.2f} (ub=${ub})."
+            )
+        elif abs(amt - float(q_int)) > BUDGET_TOLERANCE_USD:
+            errors.append(
+                f"Indivisible option ({opt.ad_id}, {opt.scope_id}) allocated ${amt:.2f} != required full indivisible quote ${q_int:.2f}."
+            )
 
 
 def evaluate_decision(
@@ -240,6 +309,9 @@ def evaluate_decision(
             errors.append(
                 f"Selected {funded_count} funded options exceeding max_selected_options={spec.max_selected_options}."
             )
+
+    checks_run.append("indivisible_quote_enforcement")
+    _check_indivisible_quotes(plan, snapshot, spec, option_map, scope_map, errors)
 
     if snapshot.request.objective == "net_value":
         for (ad_id, scope_id), amt in ad_scope_totals.items():

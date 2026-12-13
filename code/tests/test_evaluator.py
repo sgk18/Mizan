@@ -243,6 +243,31 @@ def test_reasoning_tolerance_002_and_creative_quote_and_deadline() -> None:
     res_dl = evaluate_reasoning(b_dl, b.snapshot, b.trace, spec=spec_dl)
     assert res_dl.status == "FAIL"
 
+    # Proposed test omitting estimated_cost_usd / fits_deadline when test_pricing/deadline is set -> FAIL
+    b_missing_fields = b.plan.model_copy(deep=True)
+    b_missing_fields.comparisons[1].estimated_cost_usd = None
+    b_missing_fields.comparisons[1].fits_deadline = None
+    res_missing = evaluate_reasoning(b_missing_fields, b.snapshot, b.trace, spec=spec_dl)
+    assert res_missing.status == "FAIL"
+
+    # Pending secondary.value hallucination & pending qualifying_outcomes hallucination -> FAIL
+    b_halluc = b.plan.model_copy(deep=True)
+    b_halluc.decision_metrics[2].secondary.value = 3.5
+    res_halluc = evaluate_reasoning(b_halluc, b.snapshot, b.trace, spec=b.spec)
+    assert res_halluc.status == "FAIL"
+
+    # window_ms dict schema in creative_observations enforces timestamp bounds
+    b_wm_snap = b.snapshot.model_copy(update={"video_segments": []})
+    b_wm_trace = b.trace.model_copy(deep=True)
+    b_wm_trace.creative_observations["syn-ad-win:0:5000"] = {
+        "ad_id": "syn-ad-win",
+        "window_ms": {"start_ms": 0, "end_ms": 5000},
+    }
+    b_wm_plan = b.plan.model_copy(deep=True)
+    b_wm_plan.creative_recommendations[0].reference = "02:00-02:10"
+    res_wm = evaluate_reasoning(b_wm_plan, b_wm_snap, b_wm_trace, spec=b.spec)
+    assert res_wm.status == "FAIL"
+
 
 def test_decision_layer_objective_and_degraded() -> None:
     b = _build_clean_fixture()
@@ -259,6 +284,23 @@ def test_decision_layer_objective_and_degraded() -> None:
     sub_plan = b.plan.model_copy(update={"allocations": [], "unallocated_budget_usd": 180.0})
     res_sub = evaluate_decision(sub_plan, b.snapshot, spec=b.spec)
     assert res_sub.status == "WARN"
+
+    # Indivisible partial allocation -> FAIL
+    indiv_spec = b.spec.model_copy(
+        update={"indivisible_options": ["syn-ad-win", "syn-ad-west"], "max_selected_options": 1}
+    )
+    indiv_bad_plan = b.plan.model_copy(deep=True)
+    indiv_bad_plan.allocations = [indiv_bad_plan.allocations[0].model_copy(update={"allocation_usd": 30.0})]
+    indiv_bad_plan.unallocated_budget_usd = 150.0
+    res_indiv_bad = evaluate_decision(indiv_bad_plan, b.snapshot, spec=indiv_spec)
+    assert res_indiv_bad.status == "FAIL"
+
+    # Indivisible single-choice optimal allocation passes without false objective warning
+    indiv_ok_plan = b.plan.model_copy(deep=True)
+    indiv_ok_plan.allocations = [indiv_ok_plan.allocations[0].model_copy(update={"allocation_usd": 60.0})]
+    indiv_ok_plan.unallocated_budget_usd = 120.0
+    res_indiv_ok = evaluate_decision(indiv_ok_plan, b.snapshot, spec=indiv_spec)
+    assert res_indiv_ok.status == "PASS", res_indiv_ok.warnings
 
 
 def test_consistency_check_flags_divergent_identical_evidence() -> None:
@@ -284,6 +326,21 @@ def test_consistency_check_flags_divergent_identical_evidence() -> None:
         (req_b, snap_b, plan_b, spec_b),
     ])
     assert len(out_explained["inconsistencies"]) == 0
+
+    # With different budgets or max_selected_options, divergence is explained -> 0 inconsistencies
+    req_diff_budget = req_b.model_copy(update={"budget_usd": 60.0})
+    out_diff_budget = run_consistency_check([
+        (req_a, snap_a, plan_a, b.spec),
+        (req_diff_budget, snap_b.model_copy(update={"request": req_diff_budget}), plan_b, b.spec),
+    ])
+    assert len(out_diff_budget["inconsistencies"]) == 0
+
+    spec_single = b.spec.model_copy(update={"max_selected_options": 1})
+    out_diff_spec = run_consistency_check([
+        (req_a, snap_a, plan_a, b.spec),
+        (req_b, snap_b, plan_b, spec_single),
+    ])
+    assert len(out_diff_spec["inconsistencies"]) == 0
 
 
 def test_golden_diff_and_usage_report(tmp_path: Path) -> None:
@@ -411,3 +468,18 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     assert "`case_900` | **PASS**" in eval_text
     assert "Seeded-Fault Mutation Catch Rates" in eval_text
     assert usage_out.exists()
+
+    # --strict must return 1 when CSV has CRLF/BOM/duplicate errors even if row content is valid
+    crlf_csv = tmp_path / "out_crlf.csv"
+    crlf_csv.write_bytes(csv_path.read_bytes().replace(b"\n", b"\r\n"))
+    rc_crlf = eval_main([
+        "--csv", str(crlf_csv),
+        "--requests", str(ds / "requests.csv"),
+        "--traces-dir", str(traces_dir),
+        "--dataset-dir", str(ds),
+        "--out", str(tmp_path / "eval_crlf.md"),
+        "--usage-out", "",
+        "--offline",
+        "--strict",
+    ])
+    assert rc_crlf == 1

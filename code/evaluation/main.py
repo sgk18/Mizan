@@ -41,8 +41,10 @@ def _evidence_signature(
     snap: Snapshot,
     spec: ConstraintSpec | None,
 ) -> tuple[Any, ...]:
-    """Summarize confirmed limit-passing options and active ConstraintSpec exclusions."""
+    """Summarize confirmed limit-passing options, caps, budget/economics, and ConstraintSpec."""
+    req = snap.request
     used_spec = spec or ConstraintSpec()
+    scope_caps = {sc.scope_id: sc.max_spend_usd for sc in snap.scopes}
     passing_opts = tuple(
         sorted(
             (
@@ -52,6 +54,10 @@ def _evidence_signature(
                 round(o.spend_usd, 2),
                 o.secondary.numerator,
                 o.secondary.denominator,
+                o.caps.ad_max_usd,
+                o.caps.scope_max_usd,
+                o.caps.capacity_units,
+                scope_caps.get(o.scope_id),
             )
             for o in snap.options
             if o.ad_source == "campaign"
@@ -64,12 +70,20 @@ def _evidence_signature(
     )
     return (
         passing_opts,
+        round(float(req.budget_usd), 2),
+        round(float(req.outcome_value_usd), 4) if req.outcome_value_usd is not None else None,
+        round(float(req.incentive_cost_usd), 4) if req.incentive_cost_usd is not None else None,
         tuple(sorted(used_spec.excluded_scopes)),
         tuple(sorted(used_spec.excluded_ads)),
         tuple(sorted(used_spec.included_scopes)) if used_spec.included_scopes is not None else None,
         tuple(sorted(used_spec.included_ads)) if used_spec.included_ads is not None else None,
         tuple(sorted(used_spec.custom_scope_caps.items())),
         tuple(sorted(used_spec.custom_ad_caps.items())),
+        tuple(sorted(used_spec.ad_outcome_values.items())),
+        tuple(sorted(used_spec.indivisible_options)),
+        used_spec.max_selected_options,
+        used_spec.reserve_full_budget,
+        used_spec.floor_projected_outcomes,
     )
 
 
@@ -253,8 +267,15 @@ def evaluate_run(
             + rs_res.warnings
             + dc_res.warnings
         )
-        if judge_dict and not judge_dict.get("coherent", True):
-            reasons.extend(judge_dict.get("issues") or [judge_dict.get("summary", "Judge flagged issue")])
+        if judge_dict:
+            if not judge_dict.get("coherent", True):
+                reasons.extend(judge_dict.get("issues") or [judge_dict.get("summary", "Judge flagged issue")])
+            else:
+                fallback_notes = [
+                    str(iss) for iss in (judge_dict.get("issues") or [])
+                    if "judge degraded fallback" in str(iss).lower()
+                ]
+                reasons.extend(fallback_notes)
         if not reasons:
             reasons = ["All evidence, reasoning, and decision checks passed."]
 
@@ -484,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
         if not muts.baseline_clean_passed or muts.hard_constraint_catch_rate < 1.0 or muts.reasoning_catch_rate < 0.9:
             return 1
 
-    if args.strict and fail_cnt > 0:
+    if args.strict and (fail_cnt > 0 or not eval_data["csv_validation"].ok):
         return 1
     return 0
 

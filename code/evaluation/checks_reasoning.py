@@ -127,20 +127,25 @@ def _check_decision_metrics_exact(
 
         expected = metrics.option_to_decision_metric(opt, snapshot.request, spec)
 
-        if entry.spend_usd is not None and expected.spend_usd is not None:
-            if abs(float(entry.spend_usd) - float(expected.spend_usd)) > REASONING_METRIC_TOLERANCE:
+        if entry.spend_usd is not None:
+            if expected.spend_usd is None:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) reports spend_usd={entry.spend_usd} when expected is None."
+                )
+            elif abs(float(entry.spend_usd) - float(expected.spend_usd)) > REASONING_METRIC_TOLERANCE:
                 errors.append(
                     f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) spend_usd={entry.spend_usd} != expected {expected.spend_usd}."
                 )
 
-        if (
-            entry.qualifying_outcomes is not None
-            and expected.qualifying_outcomes is not None
-            and int(entry.qualifying_outcomes) != int(expected.qualifying_outcomes)
-        ):
-            errors.append(
-                f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) qualifying_outcomes={entry.qualifying_outcomes} != expected {expected.qualifying_outcomes}."
-            )
+        if entry.qualifying_outcomes is not None:
+            if expected.qualifying_outcomes is None:
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) reports qualifying_outcomes={entry.qualifying_outcomes} when expected is None ({expected.primary.status})."
+                )
+            elif int(entry.qualifying_outcomes) != int(expected.qualifying_outcomes):
+                errors.append(
+                    f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) qualifying_outcomes={entry.qualifying_outcomes} != expected {expected.qualifying_outcomes}."
+                )
 
         if entry.primary.name != expected.primary.name:
             errors.append(
@@ -199,6 +204,10 @@ def _check_decision_metrics_exact(
                 errors.append(
                     f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) secondary.value={entry.secondary.value} differs from expected {expected.secondary.value:.2f} (> {REASONING_METRIC_TOLERANCE})."
                 )
+        elif expected.secondary.value is None and entry.secondary.value is not None:
+            errors.append(
+                f"decision_metrics[{idx}] ({pair[0]}, {pair[1]}) reports secondary.value={entry.secondary.value!r} when expected is None ({expected.secondary.status})."
+            )
         if (
             entry.secondary.numerator is not None
             and expected.secondary.numerator is not None
@@ -266,7 +275,12 @@ def _collect_creative_grounding(
                     elif isinstance(val, list):
                         parts.extend(_strip_tags(str(x)) for x in val)
             wm = obs.get("window_ms")
-            if isinstance(wm, list) and len(wm) == 2 and all(isinstance(x, (int, float)) for x in wm):
+            if isinstance(wm, dict):
+                s_ms = wm.get("start_ms")
+                e_ms = wm.get("end_ms")
+                if isinstance(s_ms, (int, float)) and isinstance(e_ms, (int, float)):
+                    bounds_by_ad.setdefault(aid, []).append((int(s_ms), int(e_ms)))
+            elif isinstance(wm, (list, tuple)) and len(wm) == 2 and all(isinstance(x, (int, float)) for x in wm):
                 bounds_by_ad.setdefault(aid, []).append((int(wm[0]), int(wm[1])))
             if parts:
                 corpus_by_ad.setdefault(aid, []).extend(parts)
@@ -409,6 +423,30 @@ def _check_proposed_tests(
                 errors.append(
                     f"comparisons[{idx}] available_for_test_usd=${comp.available_for_test_usd:.2f} != unallocated_budget_usd=${plan.unallocated_budget_usd:.2f}."
                 )
+
+        has_explicit_pricing = (
+            spec is not None
+            and spec.test_pricing is not None
+            and spec.test_pricing.arm_cost_usd is not None
+        )
+        has_explicit_deadline = spec is not None and bool(spec.test_deadline)
+        if has_explicit_pricing:
+            if comp.estimated_cost_usd is None:
+                errors.append(
+                    f"comparisons[{idx}] missing estimated_cost_usd when test_pricing.arm_cost_usd is specified."
+                )
+            if comp.available_for_test_usd is None:
+                errors.append(
+                    f"comparisons[{idx}] missing available_for_test_usd when test_pricing.arm_cost_usd is specified."
+                )
+            if comp.fits_budget is None:
+                errors.append(
+                    f"comparisons[{idx}] missing fits_budget when test_pricing.arm_cost_usd is specified."
+                )
+        if has_explicit_deadline and comp.fits_deadline is None:
+            errors.append(
+                f"comparisons[{idx}] missing fits_deadline when test_deadline is specified."
+            )
 
         if comp.estimated_cost_usd is not None and comp.fits_budget is not None:
             avail = (
