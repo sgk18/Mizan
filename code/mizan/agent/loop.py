@@ -137,6 +137,7 @@ def _run_planner_turns(
     max_turns: int,
     role_name: str,
 ) -> Plan | None:
+    seen_calls: set[tuple[str, str]] = set()
     for turn_idx in range(1, max_turns + 1):
         _check_token_budget(trace, settings.max_case_tokens)
         resp = client.chat(
@@ -178,7 +179,26 @@ def _run_planner_turns(
                 fn = tc.get("function", {})
                 fn_name = str(fn.get("name") or "")
                 fn_args = fn.get("arguments", "{}")
-                tool_result = runtime.execute(fn_name, fn_args)
+                try:
+                    canon_args = json.dumps(
+                        json.loads(fn_args) if isinstance(fn_args, str) else fn_args,
+                        sort_keys=True,
+                        ensure_ascii=True,
+                    )
+                except Exception:
+                    canon_args = str(fn_args)
+                call_key = (fn_name, canon_args)
+                if fn_name not in ("submit_plan", "check_plan") and call_key in seen_calls:
+                    tool_result = {
+                        "note": (
+                            f"DUPLICATE_CALL: {fn_name} already succeeded with identical arguments earlier. "
+                            "Do NOT call it again; proceed directly to the next step (e.g., submit_plan)."
+                        )
+                    }
+                else:
+                    tool_result = runtime.execute(fn_name, fn_args)
+                    if "error" not in tool_result:
+                        seen_calls.add(call_key)
                 trace.steps.append(
                     {
                         "turn": turn_idx,
