@@ -209,8 +209,6 @@ class LLMClient:
                 "temperature": temp,
                 "max_tokens": capped_tokens,
             }
-            if "gemma-4" in m_name.lower():
-                payload["reasoning_effort"] = "minimal"
             ck = _canonical_hash(payload)
             return ck, self.llm_cache_dir / f"{ck}.json"
 
@@ -346,8 +344,6 @@ class LLMClient:
             kwargs["tool_choice"] = tool_choice
         if response_format is not None:
             kwargs["response_format"] = response_format
-        if "gemma-4" in model.lower():
-            kwargs["reasoning_effort"] = "minimal"
 
         last_err: Exception | None = None
         max_attempts = 6
