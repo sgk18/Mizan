@@ -59,6 +59,14 @@ def _extract_retry_delay_secs(exc: Exception) -> float | None:
     return None
 
 
+def _record_gemma_tpm(tokens: int) -> None:
+    now = time.monotonic()
+    with _GEMMA_TPM_LOCK:
+        cutoff = now - _GEMMA_TPM_WINDOW_SECS
+        _GEMMA_TPM_WINDOW[:] = [(t, tok) for t, tok in _GEMMA_TPM_WINDOW if t > cutoff]
+        _GEMMA_TPM_WINDOW.append((now, tokens))
+
+
 def _pace_gemma_tpm(est_tokens: int) -> None:
     """Smoothly pace gemma-4 calls inside the 15k free-tier TPM bucket."""
     while True:
@@ -345,13 +353,13 @@ class LLMClient:
         max_attempts = 6
         is_gemma4 = "gemma-4" in model.lower()
         est_in_tokens = (
-            max(500, (len(json.dumps(messages, ensure_ascii=True, default=str)) + len(json.dumps(tools or [], ensure_ascii=True))) // 4)
+            max(500, (len(json.dumps(messages, ensure_ascii=True, default=str)) + len(json.dumps(tools or [], ensure_ascii=True))) // 3)
             if is_gemma4
             else 0
         )
         for attempt in range(max_attempts):
             try:
-                if is_gemma4:
+                if is_gemma4 and attempt == 0:
                     _pace_gemma_tpm(est_in_tokens)
                 completion = client.chat.completions.create(**kwargs)
                 msg = completion.choices[0].message
@@ -375,6 +383,8 @@ class LLMClient:
                 usage = getattr(completion, "usage", None)
                 in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
                 out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                if is_gemma4 and attempt > 0 and in_tok > 0:
+                    _record_gemma_tpm(in_tok)
                 return {
                     "content": msg.content or "",
                     "tool_calls": tool_calls_out,
