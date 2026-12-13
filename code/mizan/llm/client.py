@@ -150,7 +150,7 @@ class LLMClient:
                 self._openai_client = OpenAI(
                     api_key=self.settings.llm_api_key,
                     base_url=self.settings.llm_base_url,
-                    timeout=120.0,
+                    timeout=60.0,
                     max_retries=0,
                 )
             return self._openai_client
@@ -421,7 +421,7 @@ class LLMClient:
                     raise _DailyQuotaExhaustedError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
-                if status_code in (500, 502, 503, 504) and attempt >= 1:
+                if (status_code in (500, 502, 503, 504) or status_code is None) and attempt >= 1:
                     raise _TransientFallbackError(str(exc)) from exc
                 if status_code not in (429, 500, 502, 503, 504) and attempt >= 2:
                     break
