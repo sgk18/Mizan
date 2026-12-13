@@ -557,3 +557,290 @@ def test_all_37_samples_counterfactuals_and_g3_proposed_comparisons() -> None:
     assert computed_count == 3
     assert with_price_count == 1
     assert without_price_count == 2
+
+
+def test_counterfactual_validator_sign_cross_option_theft_and_dates() -> None:
+    cf_funded = Counterfactual(
+        ad_id="ad_1",
+        scope_id="scope_1",
+        kind="borderline_secondary",
+        changes_plan=True,
+        spend_usd=77.0,
+        base_allocation_usd=77.0,
+        counterfactual_allocation_usd=0.0,
+        allocation_delta_usd=-77.0,
+        secondary_numerator=1,
+        secondary_denominator=20,
+        secondary_value_pct=5.0,
+        secondary_operator="<=",
+        secondary_limit_pct=8.0,
+        max_tolerable_events=1,
+        min_failing_events=2,
+        next_event_shifted_pct=9.52,
+        next_event_flips=True,
+    )
+    cf_other = Counterfactual(
+        ad_id="ad_2",
+        scope_id="scope_2",
+        kind="pending_secondary",
+        changes_plan=True,
+        spend_usd=95.0,
+        base_allocation_usd=0.0,
+        counterfactual_allocation_usd=65.0,
+        allocation_delta_usd=65.0,
+        secondary_operator="<=",
+        secondary_limit_pct=8.0,
+    )
+    cf_inactive = Counterfactual(
+        ad_id="ad_3",
+        scope_id="scope_3",
+        kind="pending_secondary",
+        changes_plan=False,
+        spend_usd=333.0,
+        base_allocation_usd=0.0,
+        counterfactual_allocation_usd=0.0,
+        allocation_delta_usd=0.0,
+        secondary_operator="<=",
+        secondary_limit_pct=8.0,
+    )
+    cfs = [cf_funded, cf_other, cf_inactive]
+
+    # Case-insensitive prefix, arbitrary ISO date, custom ID token, and trailing fallback/newline ignored
+    good_rationale = (
+        "what would change this plan: Funded ad_1 in scope_1 ($77.00) shifts by $-77.00 after 2026-07-01 "
+        "(custom_variant_99).\nUnrelated trailing note mentions $999.00. [Deterministic fallback: 500]"
+    )
+    assert validate_counterfactual_rationale(good_rationale, cfs) == []
+
+    # Sign inversion: $+77.00 when allocation_delta_usd == -77.0 MUST fail
+    sign_flipped = "What would change this plan: Funded ad_1 in scope_1 ($77.00) shifts by $+77.00."
+    errs_sign = validate_counterfactual_rationale(sign_flipped, cfs)
+    assert len(errs_sign) == 1
+    assert "+77.00" in errs_sign[0]
+
+    # Negative sign inversion on positive delta: $-65.00 when allocation_delta_usd == +65.0 MUST fail
+    neg_flipped = "What would change this plan: ad_2 in scope_2 shifts by $-65.00."
+    errs_neg = validate_counterfactual_rationale(neg_flipped, cfs)
+    assert len(errs_neg) == 1
+    assert "-65.00" in errs_neg[0]
+
+    # Cross-option number theft: ad_1 sentence using ad_2's $65.00 MUST fail
+    cross_theft = "What would change this plan: Funded ad_1 in scope_1 ($77.00) shifts to $65.00."
+    errs_theft = validate_counterfactual_rationale(cross_theft, cfs)
+    assert len(errs_theft) == 1
+    assert "65.00" in errs_theft[0]
+
+    # Stealing from changes_plan=False entry ($333.00) MUST fail
+    inactive_theft = "What would change this plan: Funded ad_1 in scope_1 ($77.00) had $333.00 spend."
+    errs_inactive = validate_counterfactual_rationale(inactive_theft, cfs)
+    assert len(errs_inactive) == 1
+    assert "333.00" in errs_inactive[0]
+
+
+def test_pending_primary_saturated_scope_cap_and_unallocated_headroom() -> None:
+    req = _make_request(budget_usd=150.0)
+    # scope_1 has cap=50 and ad_1 takes all $50 (saturated scope_cap -> headroom 0!)
+    # scope_2 has cap=80 and ad_3 has unallocated headroom ($100 unallocated budget)
+    # scope_3 has ad_max_usd=0.50 (< $1.00 -> cannot enter!)
+    opt1 = _make_option(
+        ad_id="ad_1",
+        scope_id="scope_1",
+        spend_usd=50.0,
+        outcome_val=10,
+        sec_num=1,
+        sec_den=50,
+        scope_max_usd=50.0,
+    )
+    opt2 = _make_option(
+        ad_id="ad_2",
+        scope_id="scope_1",
+        spend_usd=60.0,
+        outcome_val=None,
+        outcome_status="pending",
+        sec_num=1,
+        sec_den=40,
+        scope_max_usd=50.0,
+    )
+    opt3 = _make_option(
+        ad_id="ad_3",
+        scope_id="scope_2",
+        spend_usd=80.0,
+        outcome_val=None,
+        outcome_status="pending",
+        sec_num=1,
+        sec_den=40,
+        scope_max_usd=80.0,
+    )
+    opt4 = _make_option(
+        ad_id="ad_4",
+        scope_id="scope_3",
+        spend_usd=40.0,
+        outcome_val=None,
+        outcome_status="pending",
+        sec_num=1,
+        sec_den=40,
+        ad_max_usd=0.50,
+    )
+    snap = Snapshot(
+        request=req,
+        scopes=[
+            _make_scope("scope_1", max_spend_usd=50.0),
+            _make_scope("scope_2", max_spend_usd=80.0),
+            _make_scope("scope_3"),
+        ],
+        options=[opt1, opt2, opt3, opt4],
+    )
+    res = solver.solve(snap)
+    assert res.unallocated_budget_usd == 100.0
+
+    cfs = {c.ad_id: c for c in analyze_counterfactuals(snap, solver_result=res)}
+    # Saturated scope cap: headroom = 0 < $1 -> cannot enter
+    assert cfs["ad_2"].changes_plan is False
+    assert cfs["ad_2"].break_even_cpo_usd is None
+    # Effective cap < $1 -> cannot enter
+    assert cfs["ad_4"].changes_plan is False
+    assert cfs["ad_4"].break_even_cpo_usd is None
+    # Scope with headroom + unallocated budget -> enters without displacing marginal funded option
+    assert cfs["ad_3"].changes_plan is True
+    assert cfs["ad_3"].enters_via_unallocated is True
+    assert cfs["ad_3"].break_even_outcomes == 1
+    assert cfs["ad_3"].break_even_cpo_usd == 80.0
+
+
+def test_test_design_mixed_confirmed_pending_cutoff_and_ceil_consistency() -> None:
+    req = _make_request(budget_usd=100.0, as_of="2026-06-15")
+    # ad_1 is confirmed (10 outcomes / 100 clicks = 0.10)
+    # ad_2 is pending outcome (500 clicks) — MUST NOT dilute ad_1's denominator!
+    opt_confirmed = _make_option(
+        ad_id="ad_1",
+        scope_id="scope_1",
+        spend_usd=50.0,
+        impressions=3000,
+        clicks=100,
+        outcome_val=10,
+        outcome_status="confirmed",
+        sec_window_days=4,
+        deliveries=[
+            DeliveryRecord(
+                delivery_id="deliv_c1",
+                scope_id="scope_1",
+                ad_id="ad_1",
+                delivery_date="2026-06-10",
+                impressions=3000,
+                clicks=100,
+                spend_usd=50.0,
+                outcome_count=10,
+                outcome_status="confirmed",
+                secondary_numerator=1,
+                secondary_denominator=25,
+                secondary_window_days=4,
+                secondary_status="confirmed",
+            ),
+            # Post-cutoff delivery must be ignored in lag fallback & active days
+            DeliveryRecord(
+                delivery_id="deliv_future",
+                scope_id="scope_1",
+                ad_id="ad_1",
+                delivery_date="2026-06-20",
+                impressions=0,
+                clicks=0,
+                spend_usd=0.0,
+                outcome_status="pending",
+                secondary_status="pending",
+                secondary_settles_on="2026-07-10",
+            ),
+        ],
+    )
+    opt_pending = _make_option(
+        ad_id="ad_2",
+        scope_id="scope_2",
+        spend_usd=50.0,
+        impressions=10000,
+        clicks=500,
+        outcome_val=None,
+        outcome_status="pending",
+        deliveries=[],
+    )
+    snap = Snapshot(
+        request=req,
+        scopes=[_make_scope("scope_1"), _make_scope("scope_2")],
+        options=[opt_confirmed, opt_pending],
+    )
+    res = solver.solve(snap)
+    # Force comp.arms to mention both ad_1 and ad_2 so ref_opts contains mixed confirmed+pending
+    comp = ComparisonEntry(
+        status="proposed",
+        comparison_id=None,
+        arms=["ad_1", "ad_2"],
+        varied=["copy"],
+        held_fixed=["audience"],
+    )
+    design = design_proposed_test(comp, snap, res)
+    # Numerator=10, denominator=100 (NOT 600!), active_days=1 (post-cutoff 2026-06-20 excluded), lag=4 (NOT 20!)
+    assert design.baseline_numerator == 10
+    assert design.baseline_denominator == 100
+    assert design.baseline_rate == pytest.approx(0.10, abs=1e-6)
+    assert design.active_days_observed == 1
+    assert design.reporting_lag_days == 4
+    assert design.reporting_lag_source == "secondary_window_days"
+    assert validate_test_design_arithmetic(
+        enrich_comparison_with_design(comp, snap, res, design=design),
+        design,
+        snap,
+        res,
+    ) == []
+
+    # Direct mixed confirmed+pending check on _choose_funnel_denominator
+    from mizan.analysis.test_design import _choose_funnel_denominator
+
+    d_name, _, p_out, p_den, conf_list = _choose_funnel_denominator([opt_confirmed, opt_pending], snap)
+    assert d_name == "clicks"
+    assert p_out == 10
+    assert p_den == 100
+    assert len(conf_list) == 1
+
+    # Test ceil() boundary consistency when base_den / active_days is non-integer (e.g. 100 / 3 = 33.3333)
+    delivs_3d = [
+        DeliveryRecord(
+            delivery_id=f"d3_{i}",
+            scope_id="scope_1",
+            ad_id="ad_3",
+            delivery_date=f"2026-06-0{i}",
+            impressions=1000,
+            clicks=33 if i < 3 else 34,
+            spend_usd=10.0,
+            outcome_count=3 if i < 3 else 4,
+            outcome_status="confirmed",
+            secondary_numerator=1,
+            secondary_denominator=20,
+            secondary_window_days=3,
+            secondary_status="confirmed",
+        )
+        for i in (1, 2, 3)
+    ]
+    opt_3d = _make_option(
+        ad_id="ad_3",
+        scope_id="scope_1",
+        spend_usd=30.0,
+        impressions=3000,
+        clicks=100,
+        outcome_val=10,
+        ad_max_usd=30.0,
+        deliveries=delivs_3d,
+    )
+    snap_3d = Snapshot(request=req, scopes=[_make_scope("scope_1")], options=[opt_3d])
+    res_3d = solver.solve(snap_3d)
+    comp_3d = ComparisonEntry(
+        status="proposed",
+        comparison_id=None,
+        arms=["ad_3 a", "ad_3 b"],
+        varied=["copy"],
+        held_fixed=["audience"],
+        estimated_cost_usd=20.0,  # synthetic cost without spec
+        available_for_test_usd=70.0,
+        fits_budget=True,
+    )
+    design_3d = design_proposed_test(comp_3d, snap_3d, res_3d)
+    assert validate_test_design_arithmetic(comp_3d, design_3d, snap_3d, res_3d, spec=None, enforce_explicit_pricing_rule=False) == []
+    assert any("must be None" in e for e in validate_test_design_arithmetic(comp_3d, design_3d, snap_3d, res_3d, spec=None, enforce_explicit_pricing_rule=True))
+

@@ -162,30 +162,31 @@ def _select_reference_options(
 def _choose_funnel_denominator(
     ref_opts: list[OptionStats],
     snapshot: Snapshot,
-) -> tuple[Literal["clicks", "interactions", "video_starts", "impressions"], str, int, int]:
-    """Select the funnel denominator and compute pooled (outcomes, denominator)."""
-    pooled_out = sum(
-        int(o.outcome.value)
+) -> tuple[Literal["clicks", "interactions", "video_starts", "impressions"], str, int, int, list[OptionStats]]:
+    """Select funnel denominator over confirmed-outcome options only so numerator and denominator align."""
+    confirmed_opts = [
+        o
         for o in ref_opts
         if o.outcome.status == "confirmed" and o.outcome.value is not None
-    )
-    pooled_clicks = sum(int(o.clicks) for o in ref_opts)
-    pooled_inter = sum(int(o.interactions or 0) for o in ref_opts)
-    pooled_vstarts = sum(int(o.video_starts or 0) for o in ref_opts)
-    pooled_imps = sum(int(o.impressions) for o in ref_opts)
+    ]
+    pooled_out = sum(int(o.outcome.value) for o in confirmed_opts if o.outcome.value is not None)
+    pooled_clicks = sum(int(o.clicks) for o in confirmed_opts)
+    pooled_inter = sum(int(o.interactions or 0) for o in confirmed_opts)
+    pooled_vstarts = sum(int(o.video_starts or 0) for o in confirmed_opts)
+    pooled_imps = sum(int(o.impressions) for o in confirmed_opts)
 
     event_low = snapshot.request.success_event.lower()
     is_video_event = any(kw in event_low for kw in _VIDEO_EVENT_KEYWORDS)
 
     if is_video_event and pooled_vstarts > 0 and pooled_vstarts >= pooled_out:
-        return "video_starts", "outcomes per video_start", pooled_out, pooled_vstarts
+        return "video_starts", "outcomes per video_start", pooled_out, pooled_vstarts, confirmed_opts
     if pooled_clicks > 0 and pooled_clicks >= pooled_out:
-        return "clicks", "outcomes per click", pooled_out, pooled_clicks
+        return "clicks", "outcomes per click", pooled_out, pooled_clicks, confirmed_opts
     if pooled_inter > 0 and pooled_inter >= pooled_out:
-        return "interactions", "outcomes per interaction", pooled_out, pooled_inter
+        return "interactions", "outcomes per interaction", pooled_out, pooled_inter, confirmed_opts
     if pooled_vstarts > 0 and pooled_vstarts >= pooled_out:
-        return "video_starts", "outcomes per video_start", pooled_out, pooled_vstarts
-    return "impressions", "outcomes per impression", pooled_out, max(0, pooled_imps)
+        return "video_starts", "outcomes per video_start", pooled_out, pooled_vstarts, confirmed_opts
+    return "impressions", "outcomes per impression", pooled_out, max(0, pooled_imps), confirmed_opts
 
 
 def _compute_observed_reporting_lag(
@@ -202,7 +203,12 @@ def _compute_observed_reporting_lag(
             if d.delivery_id
         }
     )
-    as_of = snapshot.request.as_of
+    as_of = snapshot.request.as_of.strip()
+    try:
+        as_of_dt: Optional[date] = date.fromisoformat(as_of)
+    except ValueError:
+        as_of_dt = None
+
     lags: list[int] = []
 
     if deliv_ids:
@@ -226,7 +232,7 @@ def _compute_observed_reporting_lag(
                 try:
                     rep_dt = date.fromisoformat(str(row["reported_on"]).strip())
                     set_dt = date.fromisoformat(str(row["settles_on"]).strip())
-                    if set_dt >= rep_dt:
+                    if (as_of_dt is None or rep_dt <= as_of_dt) and set_dt >= rep_dt:
                         lags.append((set_dt - rep_dt).days)
                 except ValueError:
                     continue
@@ -237,6 +243,8 @@ def _compute_observed_reporting_lag(
                 try:
                     deliv_dt = date.fromisoformat(d.delivery_date.strip())
                 except ValueError:
+                    continue
+                if as_of_dt is not None and deliv_dt > as_of_dt:
                     continue
                 for s_raw in (d.outcome_settles_on, d.secondary_settles_on):
                     if not s_raw:
@@ -273,8 +281,10 @@ def design_proposed_test(
 ) -> TestDesign:
     """Compute sample size, delivery volume, reporting lag, and cost/deadline feasibility for a proposed test."""
     ref_opts = _select_reference_options(comp, snapshot, solver_result)
-    denom_name, rate_unit, base_num, base_den = _choose_funnel_denominator(ref_opts, snapshot)
-    base_rate = (float(base_num) / float(base_den)) if base_den > 0 else 0.0
+    denom_name, rate_unit, base_num, base_den, confirmed_opts = _choose_funnel_denominator(
+        ref_opts, snapshot
+    )
+    stored_base_rate = round(float(base_num) / float(base_den), 6) if base_den > 0 else 0.0
 
     tp = spec.test_pricing if spec is not None else None
     if tp is not None:
@@ -285,16 +295,17 @@ def design_proposed_test(
         num_arms = 2
 
     n_per_arm = compute_two_proportion_sample_size(
-        base_rate,
+        stored_base_rate,
         mde_rel_lift=mde_rel_lift,
         alpha=alpha,
         power=power,
     )
     total_sample = (n_per_arm * num_arms) if n_per_arm is not None else None
 
-    obs_imps = sum(int(o.impressions) for o in ref_opts)
-    obs_clicks = sum(int(o.clicks) for o in ref_opts)
-    obs_spend = sum(float(o.spend_usd) for o in ref_opts)
+    volume_opts = confirmed_opts if confirmed_opts else ref_opts
+    obs_imps = sum(int(o.impressions) for o in volume_opts)
+    obs_clicks = sum(int(o.clicks) for o in volume_opts)
+    obs_spend = sum(float(o.spend_usd) for o in volume_opts)
 
     req_imps_per_arm: Optional[int] = None
     req_clicks_per_arm: Optional[int] = None
@@ -320,19 +331,13 @@ def design_proposed_test(
     total_req_imps = (req_imps_per_arm * num_arms) if req_imps_per_arm is not None else None
     total_req_clicks = (req_clicks_per_arm * num_arms) if req_clicks_per_arm is not None else None
 
+    as_of_str = snapshot.request.as_of.strip()
     distinct_dates = {
         d.delivery_date
-        for o in ref_opts
+        for o in volume_opts
         for d in o.deliveries
-        if d.delivery_date
+        if d.delivery_date and d.delivery_date.strip() <= as_of_str
     }
-    if not distinct_dates:
-        distinct_dates = {
-            d.delivery_date
-            for o in snapshot.options
-            for d in o.deliveries
-            if d.delivery_date
-        }
     active_days = max(1, len(distinct_dates))
 
     daily_imps = round(float(obs_imps) / float(active_days), 4)
@@ -341,10 +346,8 @@ def design_proposed_test(
     daily_sample_vol = round(float(base_den) / float(active_days), 4)
 
     powered_deliv_days: Optional[int] = None
-    if total_sample is not None and base_den > 0:
-        exact_daily = float(base_den) / float(active_days)
-        if exact_daily > 0:
-            powered_deliv_days = int(math.ceil(float(total_sample) / exact_daily))
+    if total_sample is not None and daily_sample_vol > 0:
+        powered_deliv_days = int(math.ceil(float(total_sample) / daily_sample_vol))
 
     effective_deliv_days = (
         int(tp.delivery_days)
@@ -379,7 +382,7 @@ def design_proposed_test(
     fits_deadline: Optional[bool] = None
     if spec is not None and spec.test_deadline and total_days is not None:
         try:
-            as_of_dt = date.fromisoformat(snapshot.request.as_of.strip())
+            as_of_dt = date.fromisoformat(as_of_str)
             deadline_dt = date.fromisoformat(spec.test_deadline.strip())
             fits_deadline = (as_of_dt + timedelta(days=total_days)) <= deadline_dt
         except ValueError:
@@ -390,7 +393,7 @@ def design_proposed_test(
         rate_unit=rate_unit,
         baseline_numerator=base_num,
         baseline_denominator=base_den,
-        baseline_rate=round(base_rate, 6),
+        baseline_rate=stored_base_rate,
         alpha=alpha,
         power=power,
         mde_rel_lift=mde_rel_lift,
@@ -509,6 +512,8 @@ def validate_test_design_arithmetic(
     snapshot: Snapshot,
     solver_result: SolverResult,
     spec: ConstraintSpec | None = None,
+    *,
+    enforce_explicit_pricing_rule: bool = True,
 ) -> list[str]:
     """Verify sample-size, delivery-volume, reporting-lag, pricing, and deadline arithmetic."""
     errors: list[str] = []
@@ -538,7 +543,10 @@ def validate_test_design_arithmetic(
             errors.append(
                 f"total_sample_size={design.total_sample_size} != sample_size_per_arm*num_arms ({expected_total_sample})."
             )
-        if design.required_impressions_per_arm is not None and design.total_required_impressions != design.required_impressions_per_arm * design.num_arms:
+        if (
+            design.required_impressions_per_arm is not None
+            and design.total_required_impressions != design.required_impressions_per_arm * design.num_arms
+        ):
             errors.append(
                 f"total_required_impressions={design.total_required_impressions} != required_impressions_per_arm*num_arms."
             )
@@ -583,26 +591,63 @@ def validate_test_design_arithmetic(
             ("design.estimated_cost_usd", design.estimated_cost_usd),
             ("design.available_for_test_usd", design.available_for_test_usd),
             ("design.fits_budget", design.fits_budget),
-            ("comp.estimated_cost_usd", comp.estimated_cost_usd),
-            ("comp.available_for_test_usd", comp.available_for_test_usd),
-            ("comp.fits_budget", comp.fits_budget),
         ):
             if val is not None:
                 errors.append(
                     f"{field_name}={val!r} must be None when spec.test_pricing.arm_cost_usd is absent."
                 )
+        if enforce_explicit_pricing_rule:
+            for field_name, val in (
+                ("comp.estimated_cost_usd", comp.estimated_cost_usd),
+                ("comp.available_for_test_usd", comp.available_for_test_usd),
+                ("comp.fits_budget", comp.fits_budget),
+            ):
+                if val is not None:
+                    errors.append(
+                        f"{field_name}={val!r} must be None when spec.test_pricing.arm_cost_usd is absent."
+                    )
+        elif comp.status == "proposed":
+            total_alloc = sum(float(a.allocation_usd) for a in solver_result.allocations)
+            expected_avail = round(float(snapshot.request.budget_usd) - total_alloc, 2)
+            if (
+                comp.available_for_test_usd is not None
+                and abs(float(comp.available_for_test_usd) - expected_avail) > validators.BUDGET_TOLERANCE_USD
+            ):
+                errors.append(
+                    f"comp.available_for_test_usd={comp.available_for_test_usd} != expected {expected_avail}."
+                )
+            if comp.estimated_cost_usd is not None and comp.fits_budget is not None:
+                avail = (
+                    float(comp.available_for_test_usd)
+                    if comp.available_for_test_usd is not None
+                    else expected_avail
+                )
+                expected_fits = float(comp.estimated_cost_usd) <= avail + validators.BUDGET_TOLERANCE_USD
+                if comp.fits_budget != expected_fits:
+                    errors.append(
+                        f"comp.fits_budget={comp.fits_budget} contradicts estimated_cost_usd={comp.estimated_cost_usd} vs available={avail}."
+                    )
     else:
         assert tp is not None and tp.arm_cost_usd is not None
-        expected_cost = round(float(design.num_arms) * float(tp.arm_cost_usd) + float(tp.one_time_fees_usd or 0.0), 2)
+        expected_cost = round(
+            float(design.num_arms) * float(tp.arm_cost_usd) + float(tp.one_time_fees_usd or 0.0),
+            2,
+        )
         total_alloc = sum(float(a.allocation_usd) for a in solver_result.allocations)
         expected_avail = round(float(snapshot.request.budget_usd) - total_alloc, 2)
         expected_fits = expected_cost <= expected_avail + validators.BUDGET_TOLERANCE_USD
 
-        if design.estimated_cost_usd is None or abs(design.estimated_cost_usd - expected_cost) > validators.BUDGET_TOLERANCE_USD:
+        if (
+            design.estimated_cost_usd is None
+            or abs(design.estimated_cost_usd - expected_cost) > validators.BUDGET_TOLERANCE_USD
+        ):
             errors.append(
                 f"design.estimated_cost_usd={design.estimated_cost_usd} != expected {expected_cost}."
             )
-        if design.available_for_test_usd is None or abs(design.available_for_test_usd - expected_avail) > validators.BUDGET_TOLERANCE_USD:
+        if (
+            design.available_for_test_usd is None
+            or abs(design.available_for_test_usd - expected_avail) > validators.BUDGET_TOLERANCE_USD
+        ):
             errors.append(
                 f"design.available_for_test_usd={design.available_for_test_usd} != expected {expected_avail}."
             )
@@ -611,11 +656,17 @@ def validate_test_design_arithmetic(
                 f"design.fits_budget={design.fits_budget} != expected {expected_fits}."
             )
         if comp.status == "proposed":
-            if comp.estimated_cost_usd is not None and abs(float(comp.estimated_cost_usd) - expected_cost) > validators.BUDGET_TOLERANCE_USD:
+            if (
+                comp.estimated_cost_usd is not None
+                and abs(float(comp.estimated_cost_usd) - expected_cost) > validators.BUDGET_TOLERANCE_USD
+            ):
                 errors.append(
                     f"comp.estimated_cost_usd={comp.estimated_cost_usd} != expected {expected_cost}."
                 )
-            if comp.available_for_test_usd is not None and abs(float(comp.available_for_test_usd) - expected_avail) > validators.BUDGET_TOLERANCE_USD:
+            if (
+                comp.available_for_test_usd is not None
+                and abs(float(comp.available_for_test_usd) - expected_avail) > validators.BUDGET_TOLERANCE_USD
+            ):
                 errors.append(
                     f"comp.available_for_test_usd={comp.available_for_test_usd} != expected {expected_avail}."
                 )
@@ -628,7 +679,7 @@ def validate_test_design_arithmetic(
     if not has_deadline:
         if design.fits_deadline is not None:
             errors.append(f"design.fits_deadline={design.fits_deadline!r} must be None without test_deadline.")
-        if comp.fits_deadline is not None:
+        if enforce_explicit_pricing_rule and comp.fits_deadline is not None:
             errors.append(f"comp.fits_deadline={comp.fits_deadline!r} must be None without test_deadline.")
     elif design.total_days is not None:
         assert spec is not None and spec.test_deadline is not None

@@ -18,13 +18,19 @@ from mizan.schemas import (
 )
 
 COUNTERFACTUAL_PREFIX = "What would change this plan:"
+_PREFIX_RE = re.compile(r"what would change this plan:", re.IGNORECASE)
+_TAIL_STOP_RE = re.compile(r"\n|\[Deterministic fallback:", re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
-_ID_TOKEN_RE = re.compile(
-    r"\b(?:case|campaign|scope|ad|arm|outcome-report|secondary-report|ad-limit|ab-test|video-segment|delivery)_\d+\b",
+_ID_TOKEN_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9_-]*_\d+\b")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_CURRENCY_SIGN_NORM_RE = re.compile(r"([-+])\s*\$")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_NEGATIVE_CONTEXT_RE = re.compile(
+    r"\b(?:decrease|decreases|decreased|drop|drops|dropped|reduce|reduces|reduced|"
+    r"reduction|lose|loses|lost|loss|fall|falls|fell|shrink|shrinks|shrank|lower|lowers|down)\b",
     re.IGNORECASE,
 )
-_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 class Counterfactual(BaseModel):
@@ -56,6 +62,7 @@ class Counterfactual(BaseModel):
     net_value_delta_usd: Optional[float] = None
     break_even_cpo_usd: Optional[float] = None
     break_even_outcomes: Optional[int] = None
+    enters_via_unallocated: bool = False
     secondary_numerator: Optional[int] = None
     secondary_denominator: Optional[int] = None
     secondary_value_pct: Optional[float] = None
@@ -199,23 +206,82 @@ def _compute_pending_primary_breakeven(
     snapshot: Snapshot,
     base_result: SolverResult,
     spec: ConstraintSpec,
-) -> tuple[Optional[float], Optional[int], bool]:
-    """Compute (break_even_cpo_usd, break_even_outcomes, can_enter) for a pending-primary option."""
+) -> tuple[Optional[float], Optional[int], bool, bool]:
+    """Compute (break_even_cpo_usd, break_even_outcomes, can_enter, enters_via_unallocated)."""
     req = snapshot.request
     if opt.secondary.status == "confirmed" and opt.secondary.meets_limit is False:
-        return None, None, False
-    if float(req.budget_usd) < 1.0:
-        return None, None, False
+        return None, None, False, False
+
+    budget_floor = max(0, math.floor(float(req.budget_usd) + 1e-9))
+    if budget_floor < 1:
+        return None, None, False, False
+
+    scope_map = {sc.scope_id: sc for sc in snapshot.scopes}
+    ad_cap = solver._effective_ad_cap(opt, spec)
+    scope_cap = solver._effective_scope_cap(opt.scope_id, scope_map, snapshot.options, spec)
+
+    effective_ub = budget_floor
+    if ad_cap is not None:
+        effective_ub = min(effective_ub, max(0, math.floor(float(ad_cap) + 1e-9)))
+    if scope_cap is not None:
+        effective_ub = min(effective_ub, max(0, math.floor(float(scope_cap) + 1e-9)))
+    if opt.caps.capacity_units is not None and opt.caps.capacity_units <= 0:
+        effective_ub = 0
+    if effective_ub < 1:
+        return None, None, False, False
+
+    scope_allocated = sum(
+        float(a.allocation_usd)
+        for a in base_result.allocations
+        if a.scope.scope_id == opt.scope_id
+    )
+    if scope_cap is not None:
+        scope_headroom = float(max(0, math.floor(float(scope_cap) + 1e-9))) - scope_allocated
+        if scope_headroom < 1.0 - 1e-9:
+            return None, None, False, False
+    else:
+        scope_headroom = float("inf")
+
+    if solver._is_indivisible_option(opt, spec):
+        raw_quote = (
+            float(ad_cap)
+            if ad_cap is not None
+            else (float(req.budget_usd) if spec.reserve_full_budget else float(effective_ub))
+        )
+        q_int = round(raw_quote)
+        if abs(raw_quote - q_int) > 1e-6 or q_int <= 0 or q_int > effective_ub or q_int > scope_headroom + 1e-9:
+            return None, None, False, False
+        min_needed_usd = float(q_int)
+    else:
+        min_needed_usd = 1.0
+
+    selected_count = sum(1 for a in base_result.allocations if a.allocation_usd > 0)
+    slots_available = (
+        spec.max_selected_options is None or selected_count < int(spec.max_selected_options)
+    )
+    if spec.max_selected_options is not None and int(spec.max_selected_options) <= 0:
+        return None, None, False, False
+
+    has_unallocated = (
+        base_result.unallocated_budget_usd >= min_needed_usd - 1e-9
+        and scope_headroom >= min_needed_usd - 1e-9
+        and slots_available
+    )
 
     marginal_cpo = _marginal_funded_cpo(snapshot, base_result, spec)
 
     if req.objective == "net_value":
         ov = resolve_outcome_value_usd(opt, req, spec)
         if ov is None:
-            return None, None, False
+            return None, None, False, False
         unit_net = float(ov) - float(req.incentive_cost_usd or 0.0)
         if unit_net <= 0:
-            return None, None, False
+            return None, None, False, False
+
+        if has_unallocated:
+            be_cpo = round(unit_net, 2)
+            be_outcomes = math.floor(opt.spend_usd / be_cpo) + 1 if opt.spend_usd > 0 and be_cpo > 0 else 1
+            return be_cpo, max(1, be_outcomes), True, True
 
         opt_map = {(o.ad_id, o.scope_id): o for o in snapshot.options}
         funded_margins: list[float] = []
@@ -235,17 +301,20 @@ def _compute_pending_primary_breakeven(
         else:
             be_cpo = round(unit_net, 2)
         be_outcomes = math.floor(opt.spend_usd / be_cpo) + 1 if opt.spend_usd > 0 and be_cpo > 0 else 1
-        return be_cpo, be_outcomes, True
+        return be_cpo, max(1, be_outcomes), True, False
+
+    if has_unallocated:
+        be_cpo = round(float(opt.spend_usd), 2) if opt.spend_usd > 0 else None
+        if be_cpo is None:
+            return None, None, False, False
+        return be_cpo, 1, True, True
 
     if marginal_cpo is not None and marginal_cpo > 0:
         be_cpo = round(marginal_cpo, 2)
         be_outcomes = math.ceil(opt.spend_usd / marginal_cpo) if opt.spend_usd > 0 else 1
-        return be_cpo, max(1, be_outcomes), True
+        return be_cpo, max(1, be_outcomes), True, False
 
-    if base_result.unallocated_budget_usd >= 1.0 and opt.spend_usd > 0:
-        return round(float(opt.spend_usd), 2), 1, True
-
-    return None, None, False
+    return None, None, False, False
 
 
 def _run_secondary_counterfactual(
@@ -371,7 +440,7 @@ def analyze_counterfactuals(
             continue
 
         if out_status in ("pending", "unavailable", "partial_window"):
-            be_cpo, be_outcomes, can_enter = _compute_pending_primary_breakeven(
+            be_cpo, be_outcomes, can_enter, via_unalloc = _compute_pending_primary_breakeven(
                 opt, snapshot, base_result, used_spec
             )
             base_alloc = round(float(base_map.get((opt.ad_id, opt.scope_id), 0.0)), 2)
@@ -388,6 +457,7 @@ def analyze_counterfactuals(
                     base_net_value_usd=base_summary[2],
                     break_even_cpo_usd=be_cpo,
                     break_even_outcomes=be_outcomes,
+                    enters_via_unallocated=via_unalloc,
                     secondary_operator=opt.secondary.operator,
                     secondary_limit_pct=opt.secondary.limit_pct,
                     settles_on=opt.outcome.settles_on or opt.secondary.settles_on,
@@ -466,13 +536,18 @@ def _format_single_sentence(cf: Counterfactual) -> str:
         return msg + "."
 
     if cf.kind == "pending_primary":
+        if cf.enters_via_unallocated:
+            return (
+                f"If pending {cf.ad_id} in {cf.scope_id} settles at break-even CPO <= "
+                f"${cf.break_even_cpo_usd:.2f} (at least {cf.break_even_outcomes} outcomes on "
+                f"${cf.spend_usd:.2f} spend), it enters using unallocated budget without displacing funded options."
+            )
         return (
             f"If pending {cf.ad_id} in {cf.scope_id} settles at break-even CPO <= "
             f"${cf.break_even_cpo_usd:.2f} (at least {cf.break_even_outcomes} outcomes on "
             f"${cf.spend_usd:.2f} spend), it would enter the plan."
         )
 
-    # borderline_secondary
     delta = cf.allocation_delta_usd or 0.0
     if cf.next_event_flips and cf.next_event_shifted_pct is not None:
         event_label = "event" if cf.secondary_operator in ("<=", "<") else "miss"
@@ -510,51 +585,114 @@ def format_counterfactual_sentences(
     return f"{COUNTERFACTUAL_PREFIX} {' '.join(sentences)}"
 
 
-def _collect_counterfactual_numbers(counterfactuals: list[Counterfactual]) -> list[float]:
-    nums: list[float] = []
+_DELTA_FIELDS: tuple[str, ...] = (
+    "allocation_delta_usd",
+    "outcomes_delta",
+    "blended_cpo_delta_usd",
+    "net_value_delta_usd",
+)
+
+
+def _collect_cf_number_sets(
+    counterfactuals: list[Counterfactual],
+) -> tuple[list[float], list[float]]:
+    """Return (all_signed_numbers, signed_delta_numbers) from eligible Counterfactual objects."""
+    all_nums: list[float] = []
+    delta_nums: list[float] = []
     for cf in counterfactuals:
-        for val in cf.model_dump().values():
+        dumped = cf.model_dump()
+        for key, val in dumped.items():
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             fval = float(val)
             if math.isfinite(fval):
-                nums.append(fval)
-                nums.append(abs(fval))
-    return nums
+                all_nums.append(fval)
+                if key in _DELTA_FIELDS:
+                    delta_nums.append(fval)
+    return all_nums, delta_nums
+
+
+def _match_sentence_counterfactuals(
+    sentence: str,
+    pool: list[Counterfactual],
+) -> list[Counterfactual]:
+    """Associate a sentence with matching (ad_id, scope_id) Counterfactuals in pool."""
+    exact: list[Counterfactual] = []
+    partial: list[Counterfactual] = []
+    for cf in pool:
+        has_ad = bool(re.search(rf"\b{re.escape(cf.ad_id)}\b", sentence))
+        has_scope = bool(re.search(rf"\b{re.escape(cf.scope_id)}\b", sentence))
+        if has_ad and has_scope:
+            exact.append(cf)
+        elif has_ad or has_scope:
+            partial.append(cf)
+    if exact:
+        return exact
+    if partial:
+        return partial
+    return pool
 
 
 def validate_counterfactual_rationale(
     rationale: str,
     counterfactuals: list[Counterfactual],
 ) -> list[str]:
-    """Verify every numeric literal after 'What would change this plan:' matches a Counterfactual number."""
-    if COUNTERFACTUAL_PREFIX not in (rationale or ""):
+    """Verify every numeric literal after 'What would change this plan:' matches its Counterfactual."""
+    m_prefix = _PREFIX_RE.search(rationale or "")
+    if not m_prefix:
         return []
 
-    tail = rationale.split(COUNTERFACTUAL_PREFIX, 1)[1]
-    cleaned = _ID_TOKEN_RE.sub(" ", tail)
-    valid_dates = {cf.settles_on for cf in counterfactuals if cf.settles_on}
+    raw_tail = (rationale or "")[m_prefix.end():]
+    tail = _TAIL_STOP_RE.split(raw_tail, maxsplit=1)[0].strip()
+    if not tail:
+        return []
 
-    def _strip_known_date(match: re.Match[str]) -> str:
-        return " " if match.group(0) in valid_dates else match.group(0)
+    eligible_pool = [cf for cf in counterfactuals if cf.changes_plan]
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(tail) if s.strip()]
+    if not sentences:
+        sentences = [tail]
 
-    cleaned = _ISO_DATE_RE.sub(_strip_known_date, cleaned)
-
-    allowed_nums = _collect_counterfactual_numbers(counterfactuals)
     errors: list[str] = []
-    for m in _NUMBER_RE.finditer(cleaned):
-        raw = m.group(0)
-        try:
-            parsed = float(raw.replace(",", ""))
-        except ValueError:
-            continue
-        if not allowed_nums:
-            errors.append(
-                f"Counterfactual rationale mentions numeric literal {raw!r} but counterfactuals list is empty."
-            )
-            continue
-        if not any(abs(parsed - ref) <= 0.015 or abs(abs(parsed) - ref) <= 0.015 for ref in allowed_nums):
-            errors.append(
-                f"Counterfactual rationale mentions ungrounded numeric literal {raw!r} not found in Counterfactual objects."
-            )
+    for sent in sentences:
+        matched_cfs = _match_sentence_counterfactuals(sent, eligible_pool)
+        cleaned = _ID_TOKEN_RE.sub(" ", sent)
+        cleaned = _ISO_DATE_RE.sub(" ", cleaned)
+        cleaned = _CURRENCY_SIGN_NORM_RE.sub(r"$\1", cleaned)
+
+        all_nums, delta_nums = _collect_cf_number_sets(matched_cfs)
+        has_neg_context = bool(_NEGATIVE_CONTEXT_RE.search(cleaned))
+
+        for m in _NUMBER_RE.finditer(cleaned):
+            raw = m.group(0)
+            try:
+                parsed = float(raw.replace(",", ""))
+            except ValueError:
+                continue
+
+            if not all_nums:
+                errors.append(
+                    f"Counterfactual rationale mentions numeric literal {raw!r} with no matching actionable Counterfactual."
+                )
+                continue
+
+            if raw.startswith("+"):
+                ok = any(d > 0 and abs(parsed - d) <= 0.015 for d in delta_nums)
+                if not ok:
+                    errors.append(
+                        f"Counterfactual rationale mentions positive delta {raw!r} not backed by a matching positive delta."
+                    )
+            elif raw.startswith("-"):
+                ok = any(d < 0 and abs(parsed - d) <= 0.015 for d in all_nums)
+                if not ok:
+                    errors.append(
+                        f"Counterfactual rationale mentions negative literal {raw!r} not backed by a matching negative value."
+                    )
+            else:
+                ok = any(abs(parsed - ref) <= 0.015 for ref in all_nums)
+                if not ok and has_neg_context:
+                    ok = any(d < 0 and abs(parsed - abs(d)) <= 0.015 for d in delta_nums)
+                if not ok:
+                    errors.append(
+                        f"Counterfactual rationale mentions ungrounded numeric literal {raw!r} not found in matching Counterfactual objects."
+                    )
     return errors
