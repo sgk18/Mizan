@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -580,6 +581,91 @@ def apply_switching_rule(a: ModelEvalMetrics, b: ModelEvalMetrics | None) -> dic
     }
 
 
+def _snapshot_creative_cache(cache_dir: Path) -> dict[str, tuple[int, int]]:
+    creative_dir = cache_dir / "creative"
+    if not creative_dir.is_dir():
+        return {}
+    return {
+        p.name: (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in sorted(creative_dir.glob("*.json"))
+    }
+
+
+def _prepare_isolated_run_cache(source_cache_dir: Path, run_cache_dir: Path) -> Path:
+    """Create a per-model cache dir with fixed creative/ and frames/ while isolating llm/."""
+    run_cache_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("creative", "frames"):
+        src = source_cache_dir / sub
+        dst = run_cache_dir / sub
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+    (run_cache_dir / "llm").mkdir(parents=True, exist_ok=True)
+    return run_cache_dir
+
+
+def _count_usage_lines(usage_path: Path) -> int:
+    if not usage_path.is_file():
+        return 0
+    return len(usage_path.read_text(encoding="utf-8").splitlines())
+
+
+def _sum_usage_uncached_cost_usd(usage_path: Path, start_line: int = 0) -> float:
+    if not usage_path.is_file():
+        return 0.0
+    total = 0.0
+    for raw in usage_path.read_text(encoding="utf-8").splitlines()[start_line:]:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if bool(entry.get("cached", False)):
+            continue
+        c_in = int(entry.get("input_tokens") or 0)
+        c_out = int(entry.get("output_tokens") or 0)
+        r_in, r_out = mizan_main._model_rates_per_1m(str(entry.get("model") or ""))
+        total += (c_in * r_in + c_out * r_out) / 1_000_000.0
+    return total
+
+
+def _verify_creative_offline_postrun(
+    *,
+    creative_before: dict[str, tuple[int, int]],
+    active_cache_dir: Path,
+    usage_path: Path,
+    usage_start_line: int,
+) -> None:
+    creative_after = _snapshot_creative_cache(active_cache_dir)
+    if creative_after != creative_before:
+        added = sorted(set(creative_after) - set(creative_before))
+        changed = sorted(k for k in set(creative_after) & set(creative_before) if creative_after[k] != creative_before[k])
+        raise RuntimeError(
+            f"--creative-offline violation: creative cache modified (added={added[:5]}, changed={changed[:5]})."
+        )
+
+    if usage_path.is_file():
+        vision_uncached = 0
+        for raw in usage_path.read_text(encoding="utf-8").splitlines()[usage_start_line:]:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if bool(entry.get("cached", False)):
+                continue
+            role = str(entry.get("role") or "").lower()
+            if role == "vision" or role.startswith("creative") or role.startswith("vision_"):
+                vision_uncached += 1
+        if vision_uncached > 0:
+            raise RuntimeError(
+                f"--creative-offline violation: recorded {vision_uncached} uncached vision/creative call(s) in {usage_path}."
+            )
+
+
 def _run_model_batch(
     *,
     model_name: str,
@@ -588,12 +674,13 @@ def _run_model_batch(
     traces_dir: Path,
     usage_path: Path,
     cache_dir: Path | None,
+    run_cache_dir: Path,
     budget_cap_remaining_usd: float,
     n_cases: int,
     workers: int,
     offline: bool,
     creative_offline: bool,
-) -> None:
+) -> float:
     if creative_offline and cache_dir is None:
         raise RuntimeError(
             "Creative cache (.cache/creative/*.json) not found; cannot satisfy --creative-offline."
@@ -603,6 +690,13 @@ def _run_model_batch(
     traces_dir.mkdir(parents=True, exist_ok=True)
     usage_path.parent.mkdir(parents=True, exist_ok=True)
 
+    active_cache_dir = cache_dir
+    creative_before: dict[str, tuple[int, int]] = {}
+    if creative_offline and cache_dir is not None:
+        active_cache_dir = _prepare_isolated_run_cache(cache_dir, run_cache_dir)
+        creative_before = _snapshot_creative_cache(active_cache_dir)
+    usage_start_line = _count_usage_lines(usage_path)
+
     env = os.environ.copy()
     env["MODEL_PLANNER"] = model_name
     env["MODEL_CRITIC"] = model_name
@@ -610,9 +704,12 @@ def _run_model_batch(
     env["LLM_FALLBACK_MODELS"] = model_name
     env["MIZAN_TRACES_DIR"] = str(traces_dir)
     env["MIZAN_USAGE_LEDGER"] = str(usage_path)
-    if cache_dir is not None:
-        env["MIZAN_CACHE_DIR"] = str(cache_dir)
-    # main.py check_cost_guard scales 37-case spend to 500 cases: enforce remaining budget on 37 cases.
+    if active_cache_dir is not None:
+        env["MIZAN_CACHE_DIR"] = str(active_cache_dir)
+    if creative_offline:
+        env["MIZAN_CREATIVE_CACHE_ONLY"] = "1"
+    # Raw per-run abort (MIZAN_RUN_COST_CAP_USD) + 500-case scaled cap (MIZAN_COST_CAP_USD).
+    env["MIZAN_RUN_COST_CAP_USD"] = f"{max(0.0, budget_cap_remaining_usd):.4f}"
     scaled_500_cap = max(0.01, budget_cap_remaining_usd * 500.0 / max(1, n_cases))
     env["MIZAN_COST_CAP_USD"] = f"{scaled_500_cap:.2f}"
 
@@ -633,16 +730,27 @@ def _run_model_batch(
     if proc.returncode != 0:
         raise RuntimeError(f"main.py exited with code {proc.returncode} for model={model_name}")
 
+    if creative_offline and active_cache_dir is not None:
+        _verify_creative_offline_postrun(
+            creative_before=creative_before,
+            active_cache_dir=active_cache_dir,
+            usage_path=usage_path,
+            usage_start_line=usage_start_line,
+        )
+
+    return _sum_usage_uncached_cost_usd(usage_path, start_line=usage_start_line)
+
 
 def render_markdown_report(
     *,
-    metrics_a: ModelEvalMetrics,
+    metrics_a: ModelEvalMetrics | None,
     metrics_b: ModelEvalMetrics | None,
     switch_res: dict[str, Any],
     budget_cap_usd: float,
     creative_cache_dir: Path | None,
     dry_run: bool,
     planned_commands: list[str],
+    estimated_total_cost_usd: float | None = None,
 ) -> str:
     lines: list[str] = [
         "# Mizan Model Comparison Report",
@@ -651,44 +759,50 @@ def render_markdown_report(
         f"- **Creative Cache (Fixed)**: `{creative_cache_dir}`" if creative_cache_dir else "- **Creative Cache**: Not found",
         f"- **Switching Rule**: `>= {SWITCH_MIN_SCORE_GAIN_PTS:.0f}` pts sample score gain OR `>= {SWITCH_MIN_COST_REDUCTION_PCT:.0f}%` lower cost at equal score",
         f"- **Decision**: `{switch_res['decision']}` — {switch_res['reason']}",
-        "",
     ]
+    if dry_run and estimated_total_cost_usd is not None:
+        lines.append(
+            f"- **Dry-Run Estimated Spend**: `${estimated_total_cost_usd:.4f}` / `${budget_cap_usd:.2f}` "
+            f"(within_cap=`{estimated_total_cost_usd <= budget_cap_usd}`)"
+        )
+    lines.append("")
 
-    cols = [metrics_a] + ([metrics_b] if metrics_b is not None else [])
-    header = "| Metric | " + " | ".join(m.model for m in cols) + " |"
-    sep = "| --- | " + " | ".join("---" for _ in cols) + " |"
-    lines.extend([header, sep])
+    cols = [m for m in (metrics_a, metrics_b) if m is not None]
+    if cols:
+        header = "| Metric | " + " | ".join(m.model for m in cols) + " |"
+        sep = "| --- | " + " | ".join("---" for _ in cols) + " |"
+        lines.extend([header, sep])
 
-    def _lat_str(m: ModelEvalMetrics) -> str:
-        if m.avg_uncached_latency_ms_per_case is not None and (
-            m.avg_latency_ms_per_case is None
-            or abs(m.avg_uncached_latency_ms_per_case - m.avg_latency_ms_per_case) > 100.0
-        ):
-            latest = f"{m.avg_latency_ms_per_case:.1f} ms" if m.avg_latency_ms_per_case is not None else "n/a"
-            return f"{m.avg_uncached_latency_ms_per_case:.1f} ms (uncached {m.uncached_latency_sample_cases}c; latest {latest})"
-        if m.avg_latency_ms_per_case is not None:
-            return f"{m.avg_latency_ms_per_case:.1f} ms ({m.latency_sample_cases}c)"
-        return "n/a"
+        def _lat_str(m: ModelEvalMetrics) -> str:
+            if m.avg_uncached_latency_ms_per_case is not None and (
+                m.avg_latency_ms_per_case is None
+                or abs(m.avg_uncached_latency_ms_per_case - m.avg_latency_ms_per_case) > 100.0
+            ):
+                latest = f"{m.avg_latency_ms_per_case:.1f} ms" if m.avg_latency_ms_per_case is not None else "n/a"
+                return f"{m.avg_uncached_latency_ms_per_case:.1f} ms (uncached {m.uncached_latency_sample_cases}c; latest {latest})"
+            if m.avg_latency_ms_per_case is not None:
+                return f"{m.avg_latency_ms_per_case:.1f} ms ({m.latency_sample_cases}c)"
+            return "n/a"
 
-    rows = [
-        ("Matched Sample Cases", [f"{m.matched_cases}/{m.total_requests}" for m in cols]),
-        ("Exact Allocation Match", [m.allocations_exact for m in cols]),
-        ("Unallocated Budget Match", [m.unallocated_exact for m in cols]),
-        ("Decision Metrics Exact", [m.decision_metrics_exact for m in cols]),
-        ("Creative Presence Match", [m.creative_presence_match for m in cols]),
-        ("Comparisons Status Match", [m.comparisons_status_match for m in cols]),
-        ("Evidence Source Recall Avg", [m.evidence_source_recall_avg for m in cols]),
-        ("Composite Score (6-col avg)", [f"{m.composite_score_pct:.2f}%" for m in cols]),
-        ("Validator Pass Rate", [m.validator_pass_rate for m in cols]),
-        ("Degraded Cases", [f"{m.degraded_cases}/{m.traces_found}" if m.traces_found else "n/a" for m in cols]),
-        ("Critic Revision Rate", [m.critic_revision_rate for m in cols]),
-        ("Avg Tokens / Case (in / out)", [f"{m.avg_input_tokens_per_case:,.1f} / {m.avg_output_tokens_per_case:,.1f}" for m in cols]),
-        ("Avg Latency / Case", [_lat_str(m) for m in cols]),
-        ("Estimated Cost / Case", [f"${m.estimated_cost_per_case_usd:.6f}" for m in cols]),
-        ("Estimated Total 37-Case Cost", [f"${m.estimated_total_cost_usd:.4f}" for m in cols]),
-    ]
-    for label, vals in rows:
-        lines.append(f"| {label} | " + " | ".join(vals) + " |")
+        rows = [
+            ("Matched Sample Cases", [f"{m.matched_cases}/{m.total_requests}" for m in cols]),
+            ("Exact Allocation Match", [m.allocations_exact for m in cols]),
+            ("Unallocated Budget Match", [m.unallocated_exact for m in cols]),
+            ("Decision Metrics Exact", [m.decision_metrics_exact for m in cols]),
+            ("Creative Presence Match", [m.creative_presence_match for m in cols]),
+            ("Comparisons Status Match", [m.comparisons_status_match for m in cols]),
+            ("Evidence Source Recall Avg", [m.evidence_source_recall_avg for m in cols]),
+            ("Composite Score (6-col avg)", [f"{m.composite_score_pct:.2f}%" for m in cols]),
+            ("Validator Pass Rate", [m.validator_pass_rate for m in cols]),
+            ("Degraded Cases", [f"{m.degraded_cases}/{m.traces_found}" if m.traces_found else "n/a" for m in cols]),
+            ("Critic Revision Rate", [m.critic_revision_rate for m in cols]),
+            ("Avg Tokens / Case (in / out)", [f"{m.avg_input_tokens_per_case:,.1f} / {m.avg_output_tokens_per_case:,.1f}" for m in cols]),
+            ("Avg Latency / Case", [_lat_str(m) for m in cols]),
+            ("Estimated Cost / Case", [f"${m.estimated_cost_per_case_usd:.6f}" for m in cols]),
+            ("Estimated Total 37-Case Cost", [f"${m.estimated_total_cost_usd:.4f}" for m in cols]),
+        ]
+        for label, vals in rows:
+            lines.append(f"| {label} | " + " | ".join(vals) + " |")
 
     if dry_run and planned_commands:
         lines.extend(["", "## Dry-Run Planned Commands", ""])
@@ -746,9 +860,11 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = (REPO_ROOT / out_dir).resolve()
 
     spent_usd = 0.0
+    planned_est_usd = 0.0
     planned_commands: list[str] = []
 
-    # Model A: evaluate baseline CSV or run Model A
+    # Model A: evaluate baseline CSV, dry-run, or run Model A
+    metrics_a: ModelEvalMetrics | None = None
     if baseline_a_path is not None:
         traces_a = _resolve_traces_dir(args.traces_dir, baseline_a_path, sample_cids)
         usage_a = _resolve_usage_jsonl(args.usage_jsonl, baseline_a_path)
@@ -761,13 +877,13 @@ def main(argv: list[str] | None = None) -> int:
             usage_jsonl_path=usage_a,
         )
     elif args.dry_run:
-        est_a = estimate_37_case_cost_usd(args.model_a, n_cases)
+        est_a = 0.0 if args.offline else estimate_37_case_cost_usd(args.model_a, n_cases)
+        planned_est_usd += est_a
+        slug_a = _slugify(args.model_a)
         planned_commands.append(
-            f"MODEL_PLANNER={args.model_a} MODEL_CRITIC={args.model_a} python code/main.py "
-            f"--input {requests_path} --output {out_dir / (_slugify(args.model_a) + '.csv')} (est=${est_a:.4f})"
-        )
-        raise SystemExit(
-            f"[dry-run] No --baseline-a provided. Estimated Model A ({args.model_a}) cost=${est_a:.4f} <= cap=${args.budget_cap:.2f}."
+            f"MODEL_PLANNER={args.model_a} MODEL_CRITIC={args.model_a} MIZAN_RUN_COST_CAP_USD={args.budget_cap:.4f} "
+            f"python code/main.py --input {requests_path} --output {out_dir / (slug_a + '_sample.csv')} "
+            f"(est=${est_a:.4f}, cap=${args.budget_cap:.2f}, creative_cache={creative_cache_dir})"
         )
     else:
         est_a = 0.0 if args.offline else estimate_37_case_cost_usd(args.model_a, n_cases)
@@ -779,13 +895,15 @@ def main(argv: list[str] | None = None) -> int:
         csv_a = out_dir / f"{slug_a}_sample.csv"
         traces_a = out_dir / slug_a / "traces"
         usage_a = out_dir / slug_a / "usage.jsonl"
-        _run_model_batch(
+        run_cache_a = out_dir / slug_a / ".cache"
+        run_uncached_cost_a = _run_model_batch(
             model_name=args.model_a,
             requests_path=requests_path,
             out_csv=csv_a,
             traces_dir=traces_a,
             usage_path=usage_a,
             cache_dir=creative_cache_dir,
+            run_cache_dir=run_cache_a,
             budget_cap_remaining_usd=args.budget_cap,
             n_cases=n_cases,
             workers=args.workers,
@@ -801,7 +919,11 @@ def main(argv: list[str] | None = None) -> int:
             usage_jsonl_path=usage_a,
         )
         if not args.offline:
-            spent_usd += metrics_a.estimated_total_cost_usd
+            spent_usd += max(run_uncached_cost_a, metrics_a.estimated_total_cost_usd)
+            if spent_usd > args.budget_cap:
+                raise RuntimeError(
+                    f"Model A spend ${spent_usd:.4f} exceeded --budget-cap=${args.budget_cap:.2f}."
+                )
 
     # Model B: evaluate baseline CSV, dry-run, or run Model B under remaining budget cap
     metrics_b: ModelEvalMetrics | None = None
@@ -817,40 +939,53 @@ def main(argv: list[str] | None = None) -> int:
             usage_jsonl_path=usage_b,
         )
     elif args.model_b:
-        remaining_cap = args.budget_cap - spent_usd
+        remaining_cap = max(0.0, args.budget_cap - (planned_est_usd if args.dry_run else spent_usd))
+        avg_in_ref = (
+            metrics_a.avg_input_tokens_per_case
+            if metrics_a is not None and metrics_a.avg_input_tokens_per_case
+            else EST_AVG_INPUT_TOKENS_PER_CASE
+        )
+        avg_out_ref = (
+            metrics_a.avg_output_tokens_per_case
+            if metrics_a is not None and metrics_a.avg_output_tokens_per_case
+            else EST_AVG_OUTPUT_TOKENS_PER_CASE
+        )
         est_b = (
             0.0
             if args.offline
             else estimate_37_case_cost_usd(
                 args.model_b,
                 n_cases,
-                avg_in_per_case=metrics_a.avg_input_tokens_per_case or EST_AVG_INPUT_TOKENS_PER_CASE,
-                avg_out_per_case=metrics_a.avg_output_tokens_per_case or EST_AVG_OUTPUT_TOKENS_PER_CASE,
+                avg_in_per_case=avg_in_ref,
+                avg_out_per_case=avg_out_ref,
             )
         )
         slug_b = _slugify(args.model_b)
         csv_b = out_dir / f"{slug_b}_sample.csv"
         if args.dry_run:
+            planned_est_usd += est_b
             planned_commands.append(
-                f"MODEL_PLANNER={args.model_b} MODEL_CRITIC={args.model_b} python code/main.py "
-                f"--input {requests_path} --output {csv_b} "
+                f"MODEL_PLANNER={args.model_b} MODEL_CRITIC={args.model_b} MIZAN_RUN_COST_CAP_USD={remaining_cap:.4f} "
+                f"python code/main.py --input {requests_path} --output {csv_b} "
                 f"(est=${est_b:.4f}, remaining_cap=${remaining_cap:.2f}, creative_cache={creative_cache_dir})"
             )
         else:
-            if est_b > remaining_cap:
+            if remaining_cap <= 0.0 or est_b > remaining_cap:
                 raise RuntimeError(
                     f"Budget cap guard: estimated Model B ({args.model_b}) cost ${est_b:.4f} "
                     f"exceeds remaining budget cap ${remaining_cap:.4f} (cap=${args.budget_cap:.2f})."
                 )
             traces_b = out_dir / slug_b / "traces"
             usage_b = out_dir / slug_b / "usage.jsonl"
-            _run_model_batch(
+            run_cache_b = out_dir / slug_b / ".cache"
+            run_uncached_cost_b = _run_model_batch(
                 model_name=args.model_b,
                 requests_path=requests_path,
                 out_csv=csv_b,
                 traces_dir=traces_b,
                 usage_path=usage_b,
                 cache_dir=creative_cache_dir,
+                run_cache_dir=run_cache_b,
                 budget_cap_remaining_usd=remaining_cap,
                 n_cases=n_cases,
                 workers=args.workers,
@@ -866,13 +1001,28 @@ def main(argv: list[str] | None = None) -> int:
                 usage_jsonl_path=usage_b,
             )
             if not args.offline:
-                spent_usd += metrics_b.estimated_total_cost_usd
+                spent_usd += max(run_uncached_cost_b, metrics_b.estimated_total_cost_usd)
                 if spent_usd > args.budget_cap:
                     raise RuntimeError(
                         f"Comparison spend ${spent_usd:.4f} exceeded --budget-cap=${args.budget_cap:.2f}."
                     )
 
-    switch_res = apply_switching_rule(metrics_a, metrics_b)
+    if args.dry_run and planned_est_usd > args.budget_cap:
+        raise RuntimeError(
+            f"Dry-run budget cap guard: estimated total spend ${planned_est_usd:.4f} exceeds --budget-cap=${args.budget_cap:.2f}."
+        )
+
+    if metrics_a is not None:
+        switch_res = apply_switching_rule(metrics_a, metrics_b)
+    else:
+        switch_res = {
+            "decision": "DRY_RUN_PLANNED",
+            "reason": f"Dry-run planned {len(planned_commands)} run(s); est_total=${planned_est_usd:.4f} <= cap=${args.budget_cap:.2f}.",
+            "alloc_delta_pts": None,
+            "composite_delta_pts": None,
+            "cost_reduction_pct": None,
+        }
+
     md_report = render_markdown_report(
         metrics_a=metrics_a,
         metrics_b=metrics_b,
@@ -881,6 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
         creative_cache_dir=creative_cache_dir,
         dry_run=args.dry_run,
         planned_commands=planned_commands,
+        estimated_total_cost_usd=planned_est_usd if args.dry_run else None,
     )
 
     if args.out_md:
@@ -892,10 +1043,11 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "budget_cap_usd": args.budget_cap,
             "spent_usd": round(spent_usd, 4),
+            "estimated_planned_usd": round(planned_est_usd, 4) if args.dry_run else None,
             "creative_cache_dir": str(creative_cache_dir) if creative_cache_dir else None,
             "dry_run": args.dry_run,
             "planned_commands": planned_commands,
-            "model_a": asdict(metrics_a),
+            "model_a": asdict(metrics_a) if metrics_a is not None else None,
             "model_b": asdict(metrics_b) if metrics_b is not None else None,
             "switching_rule": switch_res,
         }
