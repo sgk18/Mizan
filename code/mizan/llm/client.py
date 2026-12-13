@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import random
 import threading
 import time
 from dataclasses import dataclass
@@ -22,7 +23,8 @@ T = TypeVar("T", bound=BaseModel)
 
 _LEDGER_LOCK = threading.Lock()
 _EXHAUSTED_LOCK = threading.Lock()
-_EXHAUSTED_MODELS: set[str] = set()
+_EXHAUSTED_MODELS: dict[str, float] = {}
+_EXHAUSTED_TTL_SECONDS = 1800.0
 
 
 class OfflineCacheMissError(RuntimeError):
@@ -201,8 +203,12 @@ class LLMClient:
                 f"Offline cache miss for role={role}, model={chosen_model}, key={primary_key[:12]}"
             )
 
+        now = time.monotonic()
         with _EXHAUSTED_LOCK:
-            active_models = [m for m in candidate_models if m not in _EXHAUSTED_MODELS]
+            active_models = [
+                m for m in candidate_models
+                if (exp := _EXHAUSTED_MODELS.get(m)) is None or now >= exp
+            ]
         if not active_models:
             active_models = list(candidate_models)
 
@@ -234,7 +240,7 @@ class LLMClient:
             except _DailyQuotaExhaustedError as exc:
                 last_err = exc
                 with _EXHAUSTED_LOCK:
-                    _EXHAUSTED_MODELS.add(cand)
+                    _EXHAUSTED_MODELS[cand] = time.monotonic() + _EXHAUSTED_TTL_SECONDS
                 continue
             except _TransientFallbackError as exc:
                 last_err = exc
@@ -336,17 +342,14 @@ class LLMClient:
                     raise _DailyQuotaExhaustedError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
-                if status_code != 429 and attempt >= 2:
-                    if status_code in (500, 502, 503, 504):
-                        raise _TransientFallbackError(str(exc)) from exc
-                    if attempt >= 2:
-                        break
+                if status_code not in (429, 500, 502, 503, 504) and attempt >= 2:
+                    break
                 if attempt == max_attempts - 1:
                     if status_code in (429, 500, 502, 503, 504):
                         raise _TransientFallbackError(str(exc)) from exc
                     break
-                backoff = min(2 ** (attempt + 1), 20) if status_code == 429 else min(2 ** attempt, 4)
-                time.sleep(backoff)
+                base = min(2 ** (attempt + 1), 16) if status_code == 429 else min(2 ** attempt, 12)
+                time.sleep(base + random.uniform(0.0, 1.5))
         raise RuntimeError(f"OpenAI-compatible LLM call failed after retries: {last_err}") from last_err
 
     def _call_anthropic_with_retry(
