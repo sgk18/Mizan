@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -126,6 +127,11 @@ def _try_direct_draft(
     return None
 
 
+def _strip_thoughts(text: str) -> str:
+    cleaned = re.sub(r"<thought>.*?</thought>", "", text or "", flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
 def _compact_tool_result_for_llm(fn_name: str, tool_result: dict[str, Any]) -> dict[str, Any]:
     """Strip redundant text duplication before sending tool results to the LLM (full result stays in Trace)."""
     if not isinstance(tool_result, dict) or "error" in tool_result:
@@ -192,7 +198,7 @@ def _run_planner_turns(
 
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
-            "content": resp.content or "",
+            "content": _strip_thoughts(resp.content or "") if resp.tool_calls else (resp.content or ""),
         }
         raw_choices = (resp.raw or {}).get("choices") or []
         raw_msg = (
@@ -205,8 +211,6 @@ def _run_planner_turns(
 
         if raw_msg.get("extra_content") is not None:
             assistant_msg["extra_content"] = raw_msg["extra_content"]
-        if raw_msg.get("reasoning_content") is not None:
-            assistant_msg["reasoning_content"] = raw_msg["reasoning_content"]
 
         raw_tool_calls = raw_msg.get("tool_calls")
         if raw_tool_calls:
