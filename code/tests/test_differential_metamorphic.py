@@ -39,7 +39,39 @@ from mizan.schemas import (  # noqa: E402
     SecondarySummary,
     Snapshot,
 )
-from mizan.solver import _effective_ad_cap, _effective_scope_cap, solve  # noqa: E402
+from mizan.solver import solve  # noqa: E402
+
+
+def _ref_scope_cap(
+    scope_id: str,
+    scope_map: dict[str, ScopeInfo],
+    options: list[OptionStats],
+    spec: ConstraintSpec,
+) -> float | None:
+    """Independent reference scope cap: min over ScopeInfo, OptionCaps, and ConstraintSpec."""
+    caps: list[float] = []
+    sc = scope_map.get(scope_id)
+    if sc is not None and sc.max_spend_usd is not None:
+        caps.append(float(sc.max_spend_usd))
+    for opt in options:
+        if opt.scope_id == scope_id and opt.caps.scope_max_usd is not None:
+            caps.append(float(opt.caps.scope_max_usd))
+    if scope_id in spec.custom_scope_caps:
+        caps.append(float(spec.custom_scope_caps[scope_id]))
+    return min(caps) if caps else None
+
+
+def _ref_ad_cap(opt: OptionStats, spec: ConstraintSpec) -> float | None:
+    """Independent reference ad cap: min over OptionCaps and ConstraintSpec (pair or bare ad_id)."""
+    caps: list[float] = []
+    if opt.caps.ad_max_usd is not None:
+        caps.append(float(opt.caps.ad_max_usd))
+    pair_key = f"{opt.ad_id}:{opt.scope_id}"
+    if pair_key in spec.custom_ad_caps:
+        caps.append(float(spec.custom_ad_caps[pair_key]))
+    if opt.ad_id in spec.custom_ad_caps:
+        caps.append(float(spec.custom_ad_caps[opt.ad_id]))
+    return min(caps) if caps else None
 
 
 def brute_force_solve(
@@ -50,11 +82,12 @@ def brute_force_solve(
 
     Enumerates all integer allocations x_i in Z>=0 satisfying:
       - campaign source, option eligibility, scope eligibility
+      - ConstraintSpec allow/deny filters (excluded_scopes/ads, included_scopes/ads)
       - confirmed positive outcome & spend > 0
       - confirmed secondary meeting limit
       - sum x_i <= floor(budget_usd)
       - per-scope sum_{i in scope} x_i <= floor(scope_cap)
-      - x_i <= floor(ad_cap), x_i <= floor(capacity_cap_exact)
+      - x_i <= floor(ad_cap), x_i <= floor(capacity_units * spend / outcomes)
       - net_value margin_per_dollar > 0
     Returns (best_objective_value, {(ad_id, scope_id): x_i}).
     """
@@ -64,14 +97,28 @@ def brute_force_solve(
     if budget_floor <= 0:
         return 0.0, {}
 
+    excluded_scopes = set(used_spec.excluded_scopes)
+    excluded_ads = set(used_spec.excluded_ads)
+    included_scopes = set(used_spec.included_scopes) if used_spec.included_scopes is not None else None
+    included_ads = set(used_spec.included_ads) if used_spec.included_ads is not None else None
+
     scope_map = {sc.scope_id: sc for sc in snap.scopes}
     eligible_entries: list[tuple[OptionStats, int, float]] = []
 
     for opt in sorted(snap.options, key=lambda o: (o.ad_id, o.scope_id)):
+        pair_key = f"{opt.ad_id}:{opt.scope_id}"
         if opt.ad_source != "campaign" or opt.eligible is not True:
             continue
         sc = scope_map.get(opt.scope_id)
         if sc is not None and sc.eligible is False:
+            continue
+        if opt.scope_id in excluded_scopes:
+            continue
+        if opt.ad_id in excluded_ads or pair_key in excluded_ads:
+            continue
+        if included_scopes is not None and opt.scope_id not in included_scopes:
+            continue
+        if included_ads is not None and opt.ad_id not in included_ads and pair_key not in included_ads:
             continue
         if opt.outcome.status != "confirmed" or opt.outcome.value is None or opt.outcome.value <= 0:
             continue
@@ -80,8 +127,8 @@ def brute_force_solve(
         if opt.secondary.status != "confirmed" or opt.secondary.meets_limit is not True:
             continue
 
-        ad_cap = _effective_ad_cap(opt, used_spec)
-        scope_cap = _effective_scope_cap(opt.scope_id, scope_map, snap.options, used_spec)
+        ad_cap = _ref_ad_cap(opt, used_spec)
+        scope_cap = _ref_scope_cap(opt.scope_id, scope_map, snap.options, used_spec)
         cap_exact: float | None = None
         if opt.caps.capacity_units is not None:
             if opt.caps.capacity_units <= 0:
@@ -122,7 +169,7 @@ def brute_force_solve(
 
     scope_caps_floor: dict[str, int] = {}
     for opt, _, _ in eligible_entries:
-        sc_cap = _effective_scope_cap(opt.scope_id, scope_map, snap.options, used_spec)
+        sc_cap = _ref_scope_cap(opt.scope_id, scope_map, snap.options, used_spec)
         if sc_cap is not None:
             scope_caps_floor[opt.scope_id] = max(0, math.floor(sc_cap + 1e-9))
 
@@ -347,7 +394,7 @@ def test_differential_500_instances_against_brute_force() -> None:
         assert total_alloc <= snap.request.budget_usd + 1e-9
         assert abs((snap.request.budget_usd - total_alloc) - res.unallocated_budget_usd) <= 0.01
         for sid, stot in scope_totals.items():
-            sc_cap = _effective_scope_cap(sid, scope_map, snap.options, ConstraintSpec())
+            sc_cap = _ref_scope_cap(sid, scope_map, snap.options, ConstraintSpec())
             if sc_cap is not None:
                 assert stot <= sc_cap + 1e-9
 

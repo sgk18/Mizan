@@ -238,3 +238,42 @@ def test_manifest_never_leaks_secrets_or_credentials(
     pr_hashes = compute_prompt_hashes()
     assert "marketing_requests.csv" in ds_hashes
     assert "planner.md" in pr_hashes
+
+
+def test_manifest_since_iso_handles_z_and_offset_timezones(tmp_path: Path) -> None:
+    """Ensure Z and +00:00 / offset UTC timestamps compare accurately via datetime."""
+    settings = _make_settings(tmp_path)
+    entries = [
+        # Strictly earlier (23:59:59Z < 00:00:00+00:00) -> excluded
+        {"timestamp": "2026-12-12T23:59:59Z", "input_tokens": 1000, "output_tokens": 100, "cached": False},
+        # Equal instant in +05:30 (05:30:00+05:30 == 00:00:00Z) -> included
+        {"timestamp": "2026-12-13T05:30:00+05:30", "input_tokens": 100, "output_tokens": 20, "cached": True},
+        # Later with Z suffix -> included ("Z" > "+" lexicographically, but datetime handles both)
+        {"timestamp": "2026-12-13T00:01:00Z", "input_tokens": 200, "output_tokens": 30, "cached": False},
+    ]
+    settings.usage_ledger_path.write_text(
+        "\n".join(json.dumps(e) for e in entries) + "\n",
+        encoding="utf-8",
+    )
+    out_csv = tmp_path / "output.csv"
+    out_csv.write_text("case_id\n", encoding="utf-8")
+
+    # Note: "+00:00" vs "Z" fails naive string compare ("+" < "Z"), so use Z vs +00:00 both ways
+    m1 = build_run_manifest(
+        settings=settings,
+        run_started_at="2026-12-13T00:00:00+00:00",
+        output_path=out_csv,
+    )
+    assert m1["llm_calls_count"] == 2
+    assert m1["total_input_tokens"] == 300
+    assert m1["total_output_tokens"] == 50
+    assert m1["cache_hit_rate"] == 0.5
+
+    m2 = build_run_manifest(
+        settings=settings,
+        run_started_at="2026-12-13T00:00:00Z",
+        output_path=out_csv,
+    )
+    assert m2["llm_calls_count"] == 2
+    assert m2["total_input_tokens"] == 300
+    assert m2["total_output_tokens"] == 50

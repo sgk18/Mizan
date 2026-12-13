@@ -92,6 +92,19 @@ def compute_prompt_hashes(prompts_dir: str | Path | None = None) -> dict[str, st
     return hashes
 
 
+def _parse_iso_dt(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _aggregate_usage_ledger(
     usage_ledger_path: Path,
     *,
@@ -101,6 +114,7 @@ def _aggregate_usage_ledger(
     if not usage_ledger_path.exists():
         return 0, 0.0, 0, 0
 
+    since_dt = _parse_iso_dt(since_iso) if since_iso else None
     calls = 0
     cached_calls = 0
     total_in = 0
@@ -114,8 +128,13 @@ def _aggregate_usage_ledger(
         except json.JSONDecodeError:
             continue
         ts = str(entry.get("timestamp") or "")
-        if since_iso and ts and ts < since_iso:
-            continue
+        if since_iso and ts:
+            ts_dt = _parse_iso_dt(ts)
+            if since_dt is not None and ts_dt is not None:
+                if ts_dt < since_dt:
+                    continue
+            elif ts < since_iso:
+                continue
         calls += 1
         if bool(entry.get("cached", False)):
             cached_calls += 1
