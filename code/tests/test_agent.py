@@ -1055,6 +1055,7 @@ def test_rerun_degraded_replaces_only_degraded_rows(
     out_csv = tmp_path / "out.csv"
     write_output_csv([row1, row2], out_csv)
 
+    settings.traces_dir.mkdir(parents=True, exist_ok=True)
     (settings.traces_dir / "case_01.jsonl").write_text(json.dumps({"case_id": "case_01", "degraded": True}) + "\n", encoding="utf-8")
     (settings.traces_dir / "case_02.jsonl").write_text(json.dumps({"case_id": "case_02", "degraded": False}) + "\n", encoding="utf-8")
 
