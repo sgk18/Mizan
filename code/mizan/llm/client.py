@@ -28,7 +28,7 @@ _EXHAUSTED_MODELS: dict[str, float] = {}
 _EXHAUSTED_TTL_SECONDS = 1800.0
 _GEMMA_TPM_LOCK = threading.Lock()
 _GEMMA_TPM_WINDOWS: dict[str, list[tuple[float, int]]] = {}
-_GEMMA_TPM_LIMIT = 14000
+_GEMMA_TPM_LIMIT = 12000
 _GEMMA_TPM_WINDOW_SECS = 62.0
 
 
@@ -282,8 +282,9 @@ class LLMClient:
         serving_model = ordered_models[0]
         resp_data: dict[str, Any] | None = None
         t0 = time.perf_counter()
-        for cand in ordered_models:
+        for cand_idx, cand in enumerate(ordered_models):
             serving_model = cand
+            has_more_cands = cand_idx < len(ordered_models) - 1
             try:
                 if self.settings.llm_provider == "anthropic":
                     resp_data = self._call_anthropic_with_retry(
@@ -293,15 +294,18 @@ class LLMClient:
                         max_tokens=capped_tokens,
                     )
                 else:
-                    resp_data = self._call_openai_with_retry(
-                        model=cand,
-                        messages=messages,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        response_format=response_format,
-                        temperature=temp,
-                        max_tokens=capped_tokens,
-                    )
+                    call_kw: dict[str, Any] = {
+                        "model": cand,
+                        "messages": messages,
+                        "tools": tools,
+                        "tool_choice": tool_choice,
+                        "response_format": response_format,
+                        "temperature": temp,
+                        "max_tokens": capped_tokens,
+                    }
+                    if has_more_cands:
+                        call_kw["allow_fast_failover"] = True
+                    resp_data = self._call_openai_with_retry(**call_kw)
                 break
             except _DailyQuotaExhaustedError as exc:
                 last_err = exc
@@ -356,6 +360,7 @@ class LLMClient:
         response_format: dict[str, Any] | None,
         temperature: float,
         max_tokens: int,
+        allow_fast_failover: bool = False,
     ) -> dict[str, Any]:
         client = self._get_openai_client()
         kwargs: dict[str, Any] = {
@@ -419,9 +424,11 @@ class LLMClient:
                 status_code = getattr(exc, "status_code", None)
                 if status_code == 429 and _is_daily_quota_error(exc):
                     raise _DailyQuotaExhaustedError(str(exc)) from exc
+                if status_code == 429 and allow_fast_failover:
+                    raise _TransientFallbackError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
-                if (status_code in (500, 502, 503, 504) or status_code is None) and attempt >= 1:
+                if (status_code in (500, 502, 503, 504) or status_code is None) and attempt >= (0 if allow_fast_failover else 1):
                     raise _TransientFallbackError(str(exc)) from exc
                 if status_code not in (429, 500, 502, 503, 504) and attempt >= 2:
                     break
@@ -446,6 +453,7 @@ class LLMClient:
         messages: list[dict[str, Any]],
         temperature: float,
         max_tokens: int,
+        allow_fast_failover: bool = False,
     ) -> dict[str, Any]:
         if not self.settings.llm_api_key:
             raise RuntimeError("LLM_API_KEY is not configured for Anthropic adapter")
@@ -511,8 +519,18 @@ class LLMClient:
             max_tokens=max_tokens,
         )
         responses.append(resp)
+        def _parse_schema(raw_content: str) -> T:
+            cleaned = _strip_json_fences(raw_content)
+            try:
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+                    return schema.model_validate(parsed[0])
+            except json.JSONDecodeError:
+                pass
+            return schema.model_validate_json(cleaned)
+
         try:
-            return schema.model_validate_json(_strip_json_fences(resp.content)), responses
+            return _parse_schema(resp.content), responses
         except (ValidationError, ValueError) as first_err:
             repair_messages = list(messages) + [
                 {"role": "assistant", "content": resp.content},
@@ -534,7 +552,7 @@ class LLMClient:
                 max_tokens=max_tokens,
             )
             responses.append(resp2)
-            return schema.model_validate_json(_strip_json_fences(resp2.content)), responses
+            return _parse_schema(resp2.content), responses
 
 
 def _strip_json_fences(text: str) -> str:

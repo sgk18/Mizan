@@ -40,7 +40,7 @@ from mizan.llm.client import (
 from mizan.schemas import OutputRow, Plan, Snapshot, Trace
 from mizan.validators import ValidationResult
 
-MAX_TOOL_TURNS = 12
+MAX_TOOL_TURNS = int(os.environ.get("MIZAN_MAX_TOOL_TURNS", "12"))
 MAX_CRITIC_ROUNDS = 2
 MAX_REVISION_TOOL_TURNS = 4
 
