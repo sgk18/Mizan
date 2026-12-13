@@ -58,7 +58,7 @@ CODE_EXCLUDED_FILE_NAMES = {
     "agent-trace.zip",
     "chat_transcript.zip",
 }
-CODE_EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".zip", ".tmp"}
+CODE_EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".zip", ".tmp", ".key", ".pem", ".sqlite", ".sqlite3"}
 
 MIZAN_SESSION_MARKERS = (
     "projects\\mizan",
@@ -167,6 +167,10 @@ def build_traces(
 
     ag_files = discover_antigravity_transcripts(antigravity_dir)
     cl_files = discover_claude_transcripts(claude_dir)
+    if not ag_files and not cl_files:
+        raise RuntimeError(
+            f"No Mizan coding-agent traces found under {antigravity_dir} or {claude_dir}."
+        )
 
     redaction_totals: dict[str, int] = {}
     staged_rel_paths: list[str] = []
@@ -236,14 +240,23 @@ def build_traces(
         return summary
 
 
-def _should_exclude_code_path(rel_parts: tuple[str, ...], file_name: str, suffix: str) -> bool:
-    if any(part in CODE_EXCLUDED_DIR_NAMES for part in rel_parts[:-1]):
-        return True
+def _is_forbidden_code_filename(file_name: str, suffix: str) -> bool:
+    low_name = file_name.lower()
     if file_name in CODE_EXCLUDED_FILE_NAMES:
+        return True
+    if low_name.startswith(".env.") and low_name != ".env.example":
+        return True
+    if ".sqlite" in low_name:
         return True
     if suffix.lower() in CODE_EXCLUDED_SUFFIXES:
         return True
     return False
+
+
+def _should_exclude_code_path(rel_parts: tuple[str, ...], file_name: str, suffix: str) -> bool:
+    if any(part in CODE_EXCLUDED_DIR_NAMES for part in rel_parts[:-1]):
+        return True
+    return _is_forbidden_code_filename(file_name, suffix)
 
 
 def collect_code_files(code_dir: Path) -> list[tuple[Path, Path]]:
@@ -335,7 +348,7 @@ def _scan_zip_for_secrets(zip_path: Path) -> list[str]:
             if info.is_dir():
                 continue
             name = info.filename
-            if name.endswith((".jpg", ".jpeg", ".png", ".mp4", ".sqlite", ".zip")):
+            if name.lower().endswith((".jpg", ".jpeg", ".png", ".mp4", ".sqlite", ".zip")):
                 continue
             raw_bytes = zf.read(info)
             text = raw_bytes.decode("utf-8", errors="ignore")
@@ -351,10 +364,17 @@ def verify_submission_artifacts(
     out_dir: Path,
     log_path: Path | None = None,
     check_extract: bool = True,
+    strict_submission: bool = True,
 ) -> dict[str, object]:
     """Verify ZIP integrity, layout, exclusions, clean-dir extraction, and zero secrets."""
     errors: list[str] = []
     warnings: list[str] = []
+
+    def _report_missing_or_incomplete(msg: str) -> None:
+        if strict_submission:
+            errors.append(msg)
+        else:
+            warnings.append(msg)
 
     code_zip = out_dir / "code.zip"
     agent_trace_zip = out_dir / "agent-trace.zip"
@@ -384,17 +404,19 @@ def verify_submission_artifacts(
                 if inner_hits:
                     errors.append(f"chat_transcript.zip::log.txt contains secret pattern(s): {inner_hits}")
     else:
-        warnings.append(f"chat_transcript.zip not present in {out_dir}")
+        _report_missing_or_incomplete(f"chat_transcript.zip not present in {out_dir}")
 
     if agent_trace_zip.exists():
         errors.extend(_scan_zip_for_secrets(agent_trace_zip))
     else:
-        warnings.append(f"agent-trace.zip not present in {out_dir}")
+        _report_missing_or_incomplete(f"agent-trace.zip not present in {out_dir}")
 
     if code_zip.exists():
         errors.extend(_scan_zip_for_secrets(code_zip))
         with zipfile.ZipFile(code_zip, "r") as zf:
-            names = zf.namelist()
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            info_by_name = {i.filename: i for i in infos}
+            names = [i.filename for i in infos]
             name_set = set(names)
             for req in (
                 "README.md",
@@ -403,16 +425,34 @@ def verify_submission_artifacts(
                 "requirements.txt",
                 ".env.example",
                 "mizan/schemas.py",
+                "mizan/prompts/planner.md",
+                "mizan/prompts/critic.md",
+                "mizan/prompts/creative_describe.md",
                 "evaluation/main.py",
+                "evaluation/evaluation.md",
+                "evaluation/usage_report.md",
             ):
                 if req not in name_set:
                     errors.append(f"code.zip missing required entry: {req}")
+
+            for report_name in ("evaluation/evaluation.md", "evaluation/usage_report.md"):
+                info = info_by_name.get(report_name)
+                if info is not None and info.file_size <= 0:
+                    _report_missing_or_incomplete(f"code.zip::{report_name} is empty (0 bytes)")
+
+            trace_infos = [
+                i for i in infos
+                if i.filename.startswith("traces/") and i.filename.lower().endswith(".jsonl") and i.file_size > 0
+            ]
+            if not trace_infos:
+                _report_missing_or_incomplete("code.zip has no non-empty traces/*.jsonl files")
 
             for member in names:
                 parts = member.split("/")
                 if any(p in CODE_EXCLUDED_DIR_NAMES for p in parts):
                     errors.append(f"code.zip contains forbidden directory in {member}")
-                if Path(member).name in CODE_EXCLUDED_FILE_NAMES or Path(member).suffix.lower() in CODE_EXCLUDED_SUFFIXES:
+                m_path = Path(member)
+                if _is_forbidden_code_filename(m_path.name, m_path.suffix):
                     errors.append(f"code.zip contains forbidden file: {member}")
 
         if check_extract:
@@ -431,10 +471,11 @@ def verify_submission_artifacts(
                 if proc.returncode != 0:
                     errors.append(f"Extracted code.zip main.py --help failed ({proc.returncode}): {proc.stderr}")
     else:
-        warnings.append(f"code.zip not present in {out_dir}")
+        _report_missing_or_incomplete(f"code.zip not present in {out_dir}")
 
     return {
         "ok": len(errors) == 0,
+        "strict_submission": strict_submission,
         "errors": errors,
         "warnings": warnings,
     }
@@ -445,6 +486,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--build-traces", action="store_true", help="Export/redact traces and build agent-trace.zip + chat_transcript.zip")
     p.add_argument("--build-code", action="store_true", help="Stage clean code/ and build code.zip")
     p.add_argument("--verify", action="store_true", help="Verify ZIP integrity, layout, extraction, and secret scan")
+    p.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Downgrade missing ZIPs / empty Wave 6 reports & traces to warnings (for pre-freeze worktree checks)",
+    )
     p.add_argument("--dry-run", action="store_true", help="Inspect staging counts without writing ZIP files")
     p.add_argument("--out-dir", type=str, default=str(REPO_ROOT), help="Target directory for ZIP artifacts (default: repo root)")
     p.add_argument("--log-path", type=str, default=str(REPO_ROOT / "log.txt"), help="Path to shared log.txt")
@@ -488,6 +534,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             out_dir=out_dir,
             log_path=log_path,
             check_extract=not args.dry_run,
+            strict_submission=not args.allow_partial,
         )
         report["verify"] = ver
         print(json.dumps(report, indent=2))

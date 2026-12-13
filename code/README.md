@@ -88,9 +88,9 @@ Raises `OfflineCacheMissError` (`code/mizan/llm/client.py:LLMClient.chat`) if an
   ```
 - **Full-agent evaluator (Wave 6)**:
   ```bash
-  python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv
+  python code/evaluation/main.py --csv output.csv --requests dataset/marketing_requests.csv --out code/evaluation/evaluation.md --usage-out code/evaluation/usage_report.md
   ```
-  > Note: Wave 6 evaluator modules (`code/evaluation/main.py`, `checks_evidence.py`, `checks_reasoning.py`, `checks_decision.py`, `judge.py`, `golden_diff.py`, `mutations.py`) are `[PENDING FINAL 500-CASE METRICS]` until Wave 6 integration and Gate G5 complete.
+  > Note: Wave 6 evaluator modules (`code/evaluation/main.py`, `common.py`, `checks_evidence.py`, `checks_reasoning.py`, `checks_decision.py`, `judge.py`, `golden_diff.py`, `mutations.py`, `usage_report.py`) are `[PENDING FINAL 500-CASE METRICS]` until Wave 6 integration and Gate G5 complete.
 
 ### Automated Test & Anti-Hardcode Suite
 ```bash
@@ -173,7 +173,7 @@ Implemented in `code/mizan/analysis/counterfactual.py`:
 4. Output CSV integrity (`validate_output_csv` & `scripts/validate_output.py`): UTF-8 without BOM, strict LF line endings, RFC-4180 `csv.reader(io.StringIO(...))` parsing, compact single-line JSON arrays, and 100% `case_id` coverage.
 
 ### Nondeterminism & Cost Controls
-- **Content-hash disk cache (`code/mizan/llm/client.py:_canonical_hash`)**: Hashes `(provider, base_url, model, messages, tools, tool_choice, response_format, temperature, max_tokens[, reasoning_effort])` via SHA-256 into `.cache/llm/<sha>.json`. Under `MIZAN_TEMPERATURE=0.0`, cached `--offline` replays are byte-identical (`0` API calls).
+- **Content-hash disk cache (`code/mizan/llm/client.py:_canonical_hash`)**: Hashes `(provider, base_url, model, messages, tools, tool_choice, response_format, temperature, max_tokens[, reasoning_effort])` via SHA-256 into `.cache/llm/<sha>.json`. Under `LLM_TEMPERATURE=0.0`, cached `--offline` replays are byte-identical (`0` API calls).
 - **Truncated-thought & malformed-JSON protection**: `client.py:LLMClient.chat` skips caching incomplete `<thought>` outputs without `</thought>`, `_strip_json_fences` strips `<thought>...</thought>` blocks and code fences, and `chat_structured` retries malformed structured outputs once with the Pydantic `ValidationError` message.
 - **Deterministic solver ordering**: `solver.py:_build_candidates` sorts options by `(ad_id, scope_id)` and uses a deterministic tie-breaker (`1e-10 * sec_tiebreak + 1e-12 * (m - i)`).
 - **Rate, quota, & cost guards**: `client.py:_pace_gemma_tpm` enforces a `13,500`-token / `62s` sliding window for `gemma-4` models (`reasoning_effort="minimal"`); daily-quota 429s mark the model exhausted for `_EXHAUSTED_TTL_SECONDS = 1800.0` and fail over across `LLM_FALLBACK_MODELS`; `main.py:check_cost_guard` aborts if `MIZAN_RUN_COST_CAP_USD` is exceeded or projected 500-case cost after 37+ cases exceeds `MIZAN_COST_CAP_USD` (`$22.0`).
