@@ -428,12 +428,12 @@ class LLMClient:
                     raise _TransientFallbackError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
-                if (status_code in (500, 502, 503, 504) or status_code is None) and attempt >= (0 if allow_fast_failover else 1):
+                if (status_code in (500, 502, 503, 504) or status_code is None) and allow_fast_failover:
                     raise _TransientFallbackError(str(exc)) from exc
-                if status_code not in (429, 500, 502, 503, 504) and attempt >= 2:
+                if status_code not in (429, 500, 502, 503, 504) and status_code is not None and attempt >= 2:
                     break
                 if attempt == max_attempts - 1:
-                    if status_code in (429, 500, 502, 503, 504):
+                    if status_code in (429, 500, 502, 503, 504) or status_code is None:
                         raise _TransientFallbackError(str(exc)) from exc
                     break
                 base = min(2 ** (attempt + 1), 16) if status_code == 429 else min(2 ** attempt, 12)
