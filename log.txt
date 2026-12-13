@@ -776,3 +776,118 @@ model=Gemini 4 Hydrogen (High)
 Branch: main
 Worktree: main
 Open questions: complete 500 rows -> Wave 4 triage -> Wave 6 evaluation & packaging -> handle MCP upload via Claude/MCP while protecting AI interview finalization window.
+
+## [2026-12-13T11:37:00+05:30] Team 6 Release Documentation, Transcript Audit, and Packaging
+
+User Prompt:
+[Summary: Team 6 Wave 6 brief from Coordinator (main) to author code/README.md and code/INTERVIEW_NOTES.md, audit log.txt and coding-agent transcripts, and implement + dry-run/verify scripts/package_submission.py in C:\projects\mizan-wt-t6 (branch wt/t6-docs).]
+
+Agent Response Summary:
+Read all contract documents and verified every cited module/function in C:\projects\mizan-wt-t6\code\. Authored code/README.md (setup, env vars, reproduce/replay/eval commands, ASCII architecture & dataflow, comparisons/test-design, counterfactuals, 3-layer validation, nondeterminism & cost controls, measured G1/G3/Prompt-8 benchmarks, and [PENDING FINAL 500-CASE METRICS] placeholders) and code/INTERVIEW_NOTES.md (end-to-end case_01.jsonl trace, 5 technical decisions with measured numbers, deterministic-vs-LLM boundary, failure modes, limitations, and tested-vs-untested ledger). Audited C:\projects\Mizan\log.txt against AGENTS.md (0 leaked secrets, 0 CRLF/BOM, all 38 headers structured; flagged line 692 non-ISO date-only timestamp and line 701 literal <url> placeholder). Located 14 Mizan Antigravity transcript.jsonl files and 4 Claude Code JSONL files, implemented scripts/package_submission.py (--build-traces with secret redaction, --build-code with exclusions & .old rotation, --verify with ZIP/layout/extraction/secret checks, --dry-run), and verified full staging, redaction, extraction, and no_hardcode_check (39 files, 0 violations) without overwriting root submission ZIPs. Committed on wt/t6-docs (a2abf72).
+
+Actions:
+- Created/updated C:\projects\mizan-wt-t6\code\README.md, C:\projects\mizan-wt-t6\code\INTERVIEW_NOTES.md, and C:\projects\mizan-wt-t6\scripts\package_submission.py.
+- Verified code/tests: 96/96 passed in 36.15s with MIZAN_CACHE_DIR=C:\projects\Mizan\.cache (without shared cache, 2 tests in test_creative.py fail for missing .cache/creative and LLM_API_KEY); scripts/no_hardcode_check.py -> exit 0 (39 files, 0 violations).
+- Tested scripts/package_submission.py --build-traces --build-code --verify against temp output dir -> exit 0 (ok=true, 18 trace files with 29 redacted secret matches, chat_transcript.zip root=['agent-trace.zip', 'log.txt'], code.zip 51 files + clean-dir main.py --help exit 0 + code.zip.old rotation).
+- Committed 3 owned files on branch wt/t6-docs (commit a2abf72).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t6-docs
+Worktree: C:\projects\mizan-wt-t6
+Parent Agent: Coordinator (main)
+Files: code/README.md, code/INTERVIEW_NOTES.md, scripts/package_submission.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+## [2026-12-13T11:39:15+05:30] Team 5 Three-Layer Evaluator, Seeded-Fault Suite, Golden Diff, and Usage Report
+
+User Prompt:
+[Summary: Team 5 Wave 6 brief from Coordinator (main) to implement code/evaluation/* (checks_evidence, checks_reasoning, checks_decision, judge, golden_diff, mutations, usage_report, main) and code/tests/test_evaluator.py in C:\projects\mizan-wt-t5 (branch wt/t5-eval), verify offline + seeded-fault catch rates against sample_g3_v2.csv, and run pytest + no_hardcode_check.]
+
+Agent Response Summary:
+Implemented the full three-layer deterministic evaluator (evidence, reasoning, decision), optional LLM judge via LLMClient, field-level golden diff against sample_output.csv, cross-case (campaign_id, objective) consistency check, seeded-fault mutation harness covering 14 fault types / 26 mutations, and usage_report.md generator reading usage.jsonl with MODEL_PRICING_PER_1M. Verified 8/8 tests in test_evaluator.py, 0 violations in no_hardcode_check.py across 40 files, 37/37 PASS on sample_g3_v2.csv in offline mode, and 26/26 (100.0% hard-constraint, 100.0% reasoning) seeded-fault catch rate. Committed on wt/t5-eval (0d6c716).
+
+Actions:
+- Created code/evaluation/common.py and code/evaluation/usage_report.py; implemented code/evaluation/checks_evidence.py, checks_reasoning.py, checks_decision.py, judge.py, golden_diff.py, mutations.py, and main.py; added code/tests/test_evaluator.py.
+- Ran python -m pytest code/tests/test_evaluator.py -q -> 8 passed in 4.15s; ran python scripts/no_hardcode_check.py -> PASS (40 files, 0 violations).
+- Ran python code/evaluation/main.py --csv C:\projects\Mizan\.cache\sample_g3_v2.csv --requests dataset/sample_marketing_requests.csv --traces-dir C:\projects\Mizan\code\traces --out C:\projects\Mizan\.cache\eval_g3_check.md --usage-out C:\projects\Mizan\.cache\usage_check.md --usage-jsonl C:\projects\Mizan\usage.jsonl --offline --run-mutations --require-traces --strict -> exit 0 (37/37 PASS, 0 WARN, 0 FAIL; Golden allocations_exact_match=97.3%, unallocated_match=100.0%, decision_metrics_match=100.0%; Mutations 26/26 caught, hard=100.0%, reasoning=100.0%; Usage 1405 calls, 8,908,833 tokens, $0.6222 estimate).
+- Committed 10 owned files on wt/t5-eval (commit 0d6c716).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t5-eval
+Worktree: C:\projects\mizan-wt-t5
+Parent Agent: Coordinator (main)
+Files: code/evaluation/common.py, code/evaluation/checks_evidence.py, code/evaluation/checks_reasoning.py, code/evaluation/checks_decision.py, code/evaluation/judge.py, code/evaluation/golden_diff.py, code/evaluation/mutations.py, code/evaluation/usage_report.py, code/evaluation/main.py, code/tests/test_evaluator.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+
+## [2026-12-13T11:43:30+05:30] Team 6 Red Team Review Fixes
+
+User Prompt:
+[Summary: Address 5 Red Team review items on wt/t6-docs (a2abf72) across code/README.md and scripts/package_submission.py, re-run verification, and commit.]
+
+Agent Response Summary:
+Applied all Red Team fixes in code/README.md and scripts/package_submission.py, verified strict vs --allow-partial packaging checks, and re-ran pytest (96/96 pass) and no_hardcode_check (0 violations). Committed on wt/t6-docs.
+
+Actions:
+- Updated code/README.md: fixed evaluator CLI flags (--csv output.csv --requests dataset/marketing_requests.csv --out code/evaluation/evaluation.md --usage-out code/evaluation/usage_report.md), added common.py and usage_report.py to listed evaluation modules, and fixed LLM_TEMPERATURE=0.0.
+- Updated scripts/package_submission.py: added strict_submission=True default (with --allow-partial for pre-freeze worktree checks) requiring non-empty evaluation/evaluation.md, evaluation/usage_report.md, mizan/prompts/*.md, non-empty traces/*.jsonl, and all target ZIPs; failed build_traces() when both Antigravity and Claude trace lists are empty; excluded .env.* (except .env.example), *.key, *.pem, and *.sqlite*; and used case-insensitive .lower().endswith(...) for binary extension skipping.
+- Verified: strict --verify exited 1 on worktree with the 3 expected pre-freeze errors; --verify --allow-partial exited 0 (ok=true); empty-traces RuntimeError and forbidden-filename unit checks passed; scripts/no_hardcode_check.py exited 0 (39 files, 0 violations); python -m pytest code/tests -q with MIZAN_CACHE_DIR=C:\projects\Mizan\.cache passed 96/96 in 28.15s.
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t6-docs
+Worktree: C:\projects\mizan-wt-t6
+Parent Agent: Coordinator (main)
+Files: code/README.md, scripts/package_submission.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+## [2026-12-13T11:44:04+05:30] Team 5 Red Team Revision Fixes (Evaluator & QA)
+
+User Prompt:
+[Summary: Address Red Team REVISE findings (5 MAJOR + 4 MINOR) on wt/t5-eval (0d6c716) inside code/evaluation/* and code/tests/test_evaluator.py, add tests, re-verify pytest, no_hardcode_check, and 37-case offline evaluator + mutations.]
+
+Agent Response Summary:
+Fixed all 5 MAJOR and 4 MINOR Red Team findings inside code/evaluation/ and added regression tests in code/tests/test_evaluator.py:
+- evaluation/main.py: expanded _evidence_signature to include budget_usd, outcome_value_usd, incentive_cost_usd, option/scope caps, and full ConstraintSpec allocation fields; updated --strict to return 1 whenever csv_validation.ok is False; surfaced judge degraded fallback notes in CaseVerdict.reasons.
+- evaluation/checks_reasoning.py: handled dict and list window_ms in creative_observations; required non-None estimated_cost_usd, available_for_test_usd, fits_budget, and fits_deadline when spec.test_pricing / spec.test_deadline is present; rejected hallucinated non-None secondary.value / spend_usd / qualifying_outcomes when expected is None.
+- evaluation/checks_decision.py: enforced solver._is_indivisible_option full-quote hard constraint and aligned _compute_plan_objective with solver.solve() for indivisible options and single-choice CPO.
+- evaluation/judge.py & common.py: wrapped creative_recommendations, comparisons, and evidence_refs fields with wrap_untrusted_text; combined trace.degraded OR rationale fallback marker in row_dict_to_plan.
+- evaluation/mutations.py & tests/test_evaluator.py: added 3 new mutations (indivisible partial allocation, missing proposed-test fields, pending secondary value hallucination) and unit tests for every fix. Committed on wt/t5-eval (22f63b0).
+
+Actions:
+- Edited code/evaluation/main.py, checks_reasoning.py, checks_decision.py, judge.py, common.py, mutations.py, and code/tests/test_evaluator.py.
+- Ran python -m pytest code/tests/test_evaluator.py -q -> 8 passed in 4.19s.
+- Ran python scripts/no_hardcode_check.py -> PASS (40 files, 0 violations).
+- Ran python code/evaluation/main.py --csv C:\projects\Mizan\.cache\sample_g3_v2.csv --requests dataset/sample_marketing_requests.csv --traces-dir C:\projects\Mizan\code\traces --out C:\projects\Mizan\.cache\eval_g3_check.md --usage-out C:\projects\Mizan\.cache\usage_check.md --usage-jsonl C:\projects\Mizan\usage.jsonl --offline --run-mutations --require-traces --strict -> exit 0 (37/37 PASS, 0 WARN, 0 FAIL; Mutations 29/29 caught, hard=100.0%, reasoning=100.0%).
+- Committed 7 files on wt/t5-eval (commit 22f63b0).
+
+Context:
+tool=Antigravity IDE
+Branch: wt/t5-eval
+Worktree: C:\projects\mizan-wt-t5
+Parent Agent: Coordinator (main)
+Files: code/evaluation/main.py, code/evaluation/checks_reasoning.py, code/evaluation/checks_decision.py, code/evaluation/judge.py, code/evaluation/common.py, code/evaluation/mutations.py, code/tests/test_evaluator.py
+Note: runtime model identifier omitted (unavailable in subagent environment metadata).
+
+## [2026-12-13T12:04:00+05:30] Wave 3 Quota Calibration, Prompt Compaction, & Wave 6 Pre-Freeze Merges
+
+User Prompt:
+[Summary: Resumed Mizan autonomous completion: diagnose Gemma-4 failures, verify HackerRank MCP live slots/deadline, build Wave 6 Evaluator (Team 5) and Docs/Packaging (Team 6) in parallel worktrees, Red Team review and merge.]
+
+Agent Response Summary:
+Verified live HackerRank Orchestrate MCP status via Claude CLI (challenge are-the-campaigns-working, deadline 2026-12-13 12:30 UTC / 18:00 IST, 3 required upload slots; did not upload or finalize). Tested and reverted gemma-4-26b-a4b-it reasoning_effort=minimal after it hallucinated invalid ConstraintSpec fields and looped 4x on case_01; added duplicate-call guard (loop.py), MIZAN_SEED_CONTEXT=1, MIZAN_CRITIC_MAX_ROUNDS=0 (Cut List #5), LLM-side inspect_creative/get_video_segments deduplication, 10-case checkpoint flushing (main.py), and calibrated 429 retry/TPM pacing (client.py). Red-Team audited and merged Team 5 Evaluator (wt/t5-eval, 22f63b0) and Team 6 Docs/Packaging (wt/t6-docs, 392fcfe) into main; full test suite and G3 strict evaluation passed.
+
+Actions:
+- Queried hackerrank-orchestrate-mcp read-only via claude CLI: confirmed suryachalam18 identity, submission_open, 3 slots (code-zip, output-csv, chat-transcript), deadline 2026-12-13 12:30 UTC.
+- Tested gemma-4-26b-a4b-it minimal (1.68s tool test; failed case_01 ConstraintSpec accuracy -> reverted at c01b945) vs high thinking + MIZAN_SEED_CONTEXT=1 (case_38 Call 1 emitted exact run_allocator ConstraintSpec at 3,724 tokens).
+- Probed Gemini Flash RPD models: confirmed exact reset in ~1h33m at 13:30:00 IST (08:00:00 UTC) for 3.5-flash-lite (500 RPD), 3.1-flash-lite (500 RPD), flash-lite-latest (500 RPD), and 20-RPD Flash models.
+- Merged wt/t5-eval (22f63b0) and wt/t6-docs (392fcfe) with --no-ff after Red Team REVISE issues were resolved; removed both worktrees.
+- Verified on main: python -m pytest code/tests/ -q -> 104 passed; python scripts/no_hardcode_check.py -> PASS (41 files, 0 violations); python code/evaluation/main.py --csv .cache/sample_g3_v2.csv --strict --run-mutations --offline -> 37/37 PASS (0 WARN, 0 FAIL), 29/29 mutations caught (100% hard, 100% reasoning).
+
+Context:
+tool=Antigravity IDE
+model=Gemini 4 Hydrogen (High)
+Repo Root: C:\projects\Mizan
+Branch: main
+Worktree: main
+Files: code/main.py, code/mizan/config.py, code/mizan/llm/client.py, code/mizan/agent/loop.py, code/mizan/agent/roles.py, code/mizan/prompts/planner.md, code/evaluation/*, code/tests/test_evaluator.py, code/README.md, code/INTERVIEW_NOTES.md, scripts/package_submission.py, DECISIONS.md, docs/BOARD.md, docs/STATUS.md
+
