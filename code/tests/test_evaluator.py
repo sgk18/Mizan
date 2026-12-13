@@ -483,3 +483,49 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
         "--strict",
     ])
     assert rc_crlf == 1
+
+
+def test_extract_spec_from_trace_normalizes_empty_allowlists_and_falls_back() -> None:
+    """extract_spec_from_trace mirrors ToolRuntime._prepare_draft ([] -> None, empty submit_plan falls back)."""
+    from evaluation.common import extract_spec_from_trace
+    from mizan.schemas import Trace
+
+    trace = Trace(
+        case_id="syn-case-norm",
+        started_at="2026-06-05T00:00:00+00:00",
+        steps=[
+            {
+                "turn": 1,
+                "role": "planner",
+                "tool": "run_allocator",
+                "ok": True,
+                "arguments": json.dumps({
+                    "constraints": {
+                        "excluded_ads": ["syn-ad-bad"],
+                        "included_scopes": ["syn-scope-ok"],
+                        "included_ads": [],
+                    }
+                }),
+            },
+            {
+                "turn": 2,
+                "role": "planner",
+                "tool": "submit_plan",
+                "ok": True,
+                "arguments": json.dumps({
+                    "plan_draft": {
+                        "constraints": {
+                            "included_scopes": [],
+                            "included_ads": [],
+                        }
+                    }
+                }),
+            },
+        ],
+    )
+    spec = extract_spec_from_trace(trace)
+    assert spec is not None
+    assert spec.excluded_ads == ["syn-ad-bad"]
+    assert spec.included_scopes == ["syn-scope-ok"]
+    assert spec.included_ads is None
+

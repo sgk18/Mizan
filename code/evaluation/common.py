@@ -99,16 +99,27 @@ def load_trace(case_id: str, traces_dir: str | Path | None) -> tuple[Trace | Non
         return None, f"Malformed trace file {path.name}: {exc}"
 
 
+def _normalize_trace_spec_dict(raw_spec: dict[str, Any]) -> dict[str, Any]:
+    """Mirror ToolRuntime._normalize_constraints_dict when extracting ConstraintSpec from trace logs."""
+    cleaned = dict(raw_spec)
+    if cleaned.get("included_ads") == []:
+        cleaned["included_ads"] = None
+    if cleaned.get("included_scopes") == []:
+        cleaned["included_scopes"] = None
+    return cleaned
+
+
 def extract_spec_from_trace(trace: Trace | None) -> ConstraintSpec | None:
-    """Extract the final ConstraintSpec passed to submit_plan / check_plan / run_allocator."""
+    """Extract the final normalized ConstraintSpec matching ToolRuntime._prepare_draft."""
     if trace is None:
         return None
-    for step in reversed(trace.steps):
-        if not isinstance(step, dict):
+    allocator_spec: ConstraintSpec | None = None
+    draft_spec: ConstraintSpec | None = None
+    default_spec = ConstraintSpec()
+    for step in trace.steps:
+        if not isinstance(step, dict) or step.get("ok") is not True:
             continue
         tool = step.get("tool")
-        if step.get("ok") is not True:
-            continue
         raw_args = step.get("arguments")
         try:
             args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
@@ -116,21 +127,25 @@ def extract_spec_from_trace(trace: Trace | None) -> ConstraintSpec | None:
             continue
         if not isinstance(args, dict):
             continue
-        if tool in ("submit_plan", "check_plan"):
-            draft = args.get("plan_draft")
-            if isinstance(draft, dict) and isinstance(draft.get("constraints"), dict):
-                try:
-                    return ConstraintSpec.model_validate(draft["constraints"])
-                except ValidationError:
-                    continue
-        elif tool == "run_allocator":
+        if tool == "run_allocator":
             raw_spec = args.get("constraints")
             if isinstance(raw_spec, dict):
                 try:
-                    return ConstraintSpec.model_validate(raw_spec)
+                    allocator_spec = ConstraintSpec.model_validate(_normalize_trace_spec_dict(raw_spec))
                 except ValidationError:
                     continue
-    return None
+        elif tool in ("submit_plan", "check_plan"):
+            draft = args.get("plan_draft") if "plan_draft" in args else args
+            if isinstance(draft, dict) and isinstance(draft.get("constraints"), dict):
+                try:
+                    cand = ConstraintSpec.model_validate(_normalize_trace_spec_dict(draft["constraints"]))
+                    if allocator_spec is not None and cand == default_spec and allocator_spec != default_spec:
+                        draft_spec = allocator_spec
+                    else:
+                        draft_spec = cand
+                except ValidationError:
+                    continue
+    return draft_spec if draft_spec is not None else allocator_spec
 
 
 def row_dict_to_plan(
