@@ -27,8 +27,8 @@ _EXHAUSTED_LOCK = threading.Lock()
 _EXHAUSTED_MODELS: dict[str, float] = {}
 _EXHAUSTED_TTL_SECONDS = 1800.0
 _GEMMA_TPM_LOCK = threading.Lock()
-_GEMMA_TPM_WINDOW: list[tuple[float, int]] = []
-_GEMMA_TPM_LIMIT = 13500
+_GEMMA_TPM_WINDOWS: dict[str, list[tuple[float, int]]] = {}
+_GEMMA_TPM_LIMIT = 14000
 _GEMMA_TPM_WINDOW_SECS = 62.0
 
 
@@ -59,27 +59,39 @@ def _extract_retry_delay_secs(exc: Exception) -> float | None:
     return None
 
 
-def _record_gemma_tpm(tokens: int) -> None:
+def _record_gemma_tpm(model: str, tokens: int) -> None:
     now = time.monotonic()
     with _GEMMA_TPM_LOCK:
         cutoff = now - _GEMMA_TPM_WINDOW_SECS
-        _GEMMA_TPM_WINDOW[:] = [(t, tok) for t, tok in _GEMMA_TPM_WINDOW if t > cutoff]
-        _GEMMA_TPM_WINDOW.append((now, tokens))
+        win = [item for item in _GEMMA_TPM_WINDOWS.get(model, ()) if item[0] > cutoff]
+        win.append((now, tokens))
+        _GEMMA_TPM_WINDOWS[model] = win
 
 
-def _pace_gemma_tpm(est_tokens: int) -> None:
-    """Smoothly pace gemma-4 calls inside the 15k free-tier TPM bucket."""
+def _gemma_has_headroom(model: str, est_tokens: int) -> bool:
+    now = time.monotonic()
+    with _GEMMA_TPM_LOCK:
+        cutoff = now - _GEMMA_TPM_WINDOW_SECS
+        win = [item for item in _GEMMA_TPM_WINDOWS.get(model, ()) if item[0] > cutoff]
+        _GEMMA_TPM_WINDOWS[model] = win
+        used = sum(tok for _, tok in win)
+        return used == 0 or used + est_tokens <= _GEMMA_TPM_LIMIT
+
+
+def _pace_gemma_tpm(model: str, est_tokens: int) -> None:
+    """Smoothly pace gemma-4 calls inside each model's 15k free-tier TPM bucket."""
     while True:
         wait_s = 0.0
         now = time.monotonic()
         with _GEMMA_TPM_LOCK:
             cutoff = now - _GEMMA_TPM_WINDOW_SECS
-            _GEMMA_TPM_WINDOW[:] = [(t, tok) for t, tok in _GEMMA_TPM_WINDOW if t > cutoff]
-            used = sum(tok for _, tok in _GEMMA_TPM_WINDOW)
+            win = [item for item in _GEMMA_TPM_WINDOWS.get(model, ()) if item[0] > cutoff]
+            _GEMMA_TPM_WINDOWS[model] = win
+            used = sum(tok for _, tok in win)
             if used == 0 or used + est_tokens <= _GEMMA_TPM_LIMIT:
-                _GEMMA_TPM_WINDOW.append((now, est_tokens))
+                win.append((now, est_tokens))
                 return
-            wait_s = max(0.25, (_GEMMA_TPM_WINDOW[0][0] + _GEMMA_TPM_WINDOW_SECS) - now)
+            wait_s = max(0.25, (win[0][0] + _GEMMA_TPM_WINDOW_SECS) - now)
         time.sleep(min(wait_s, 15.0))
 
 
@@ -252,11 +264,25 @@ class LLMClient:
         if not active_models:
             active_models = list(candidate_models)
 
+        est_for_router = max(
+            500,
+            (len(json.dumps(messages, ensure_ascii=True, default=str)) + len(json.dumps(tools or [], ensure_ascii=True))) // 3,
+        )
+        # Prefer active gemma-4 sibling that currently has TPM headroom when primary gemma-4 is saturated.
+        ready_models: list[str] = []
+        deferred_models: list[str] = []
+        for m in active_models:
+            if "gemma-4" in m.lower() and not _gemma_has_headroom(m, est_for_router):
+                deferred_models.append(m)
+            else:
+                ready_models.append(m)
+        ordered_models = ready_models + deferred_models
+
         last_err: Exception | None = None
-        serving_model = active_models[0]
+        serving_model = ordered_models[0]
         resp_data: dict[str, Any] | None = None
         t0 = time.perf_counter()
-        for cand in active_models:
+        for cand in ordered_models:
             serving_model = cand
             try:
                 if self.settings.llm_provider == "anthropic":
@@ -356,7 +382,7 @@ class LLMClient:
         for attempt in range(max_attempts):
             try:
                 if is_gemma4 and attempt == 0:
-                    _pace_gemma_tpm(est_in_tokens)
+                    _pace_gemma_tpm(model, est_in_tokens)
                 completion = client.chat.completions.create(**kwargs)
                 msg = completion.choices[0].message
                 tool_calls_out: list[dict[str, Any]] = []
@@ -380,7 +406,7 @@ class LLMClient:
                 in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
                 out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
                 if is_gemma4 and attempt > 0 and in_tok > 0:
-                    _record_gemma_tpm(in_tok)
+                    _record_gemma_tpm(model, in_tok)
                 return {
                     "content": msg.content or "",
                     "tool_calls": tool_calls_out,
@@ -395,6 +421,8 @@ class LLMClient:
                     raise _DailyQuotaExhaustedError(str(exc)) from exc
                 if status_code in (400, 401, 403, 404):
                     break
+                if status_code in (500, 502, 503, 504) and attempt >= 1:
+                    raise _TransientFallbackError(str(exc)) from exc
                 if status_code not in (429, 500, 502, 503, 504) and attempt >= 2:
                     break
                 if attempt == max_attempts - 1:
