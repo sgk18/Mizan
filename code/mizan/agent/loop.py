@@ -315,7 +315,8 @@ def run_case(
             candidate_plan = repaired_plan
 
         # Critic adversarial review loop (up to MAX_CRITIC_ROUNDS revision cycles).
-        for critic_round in range(1, MAX_CRITIC_ROUNDS + 1):
+        effective_critic_rounds = min(MAX_CRITIC_ROUNDS, max(0, getattr(cfg, "critic_max_rounds", MAX_CRITIC_ROUNDS)))
+        for critic_round in range(1, effective_critic_rounds + 1):
             _check_token_budget(trace, cfg.max_case_tokens)
             verdict, critic_resps = run_critic(
                 llm,

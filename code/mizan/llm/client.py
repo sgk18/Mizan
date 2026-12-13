@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -25,6 +26,10 @@ _LEDGER_LOCK = threading.Lock()
 _EXHAUSTED_LOCK = threading.Lock()
 _EXHAUSTED_MODELS: dict[str, float] = {}
 _EXHAUSTED_TTL_SECONDS = 1800.0
+_GEMMA_TPM_LOCK = threading.Lock()
+_GEMMA_TPM_WINDOW: list[tuple[float, int]] = []
+_GEMMA_TPM_LIMIT = 13500
+_GEMMA_TPM_WINDOW_SECS = 62.0
 
 
 class OfflineCacheMissError(RuntimeError):
@@ -41,6 +46,33 @@ class _DailyQuotaExhaustedError(RuntimeError):
 
 class _TransientFallbackError(RuntimeError):
     """Internal signal that a model stayed unavailable (503/5xx) after retries and should fail over for this call."""
+
+
+def _extract_retry_delay_secs(exc: Exception) -> float | None:
+    msg = str(exc)
+    m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+    if m:
+        return float(m.group(1))
+    m2 = re.search(r"retryDelay['\"]?\s*:\s*['\"](\d+)s", msg, flags=re.IGNORECASE)
+    if m2:
+        return float(m2.group(1))
+    return None
+
+
+def _pace_gemma_tpm(est_tokens: int) -> None:
+    """Smoothly pace gemma-4 calls inside the 15k free-tier TPM bucket."""
+    while True:
+        wait_s = 0.0
+        now = time.monotonic()
+        with _GEMMA_TPM_LOCK:
+            cutoff = now - _GEMMA_TPM_WINDOW_SECS
+            _GEMMA_TPM_WINDOW[:] = [(t, tok) for t, tok in _GEMMA_TPM_WINDOW if t > cutoff]
+            used = sum(tok for _, tok in _GEMMA_TPM_WINDOW)
+            if used == 0 or used + est_tokens <= _GEMMA_TPM_LIMIT:
+                _GEMMA_TPM_WINDOW.append((now, est_tokens))
+                return
+            wait_s = max(0.25, (_GEMMA_TPM_WINDOW[0][0] + _GEMMA_TPM_WINDOW_SECS) - now)
+        time.sleep(min(wait_s, 15.0))
 
 
 def _is_daily_quota_error(exc: Exception) -> bool:
@@ -311,8 +343,16 @@ class LLMClient:
 
         last_err: Exception | None = None
         max_attempts = 6
+        is_gemma4 = "gemma-4" in model.lower()
+        est_in_tokens = (
+            max(500, (len(json.dumps(messages, ensure_ascii=True, default=str)) + len(json.dumps(tools or [], ensure_ascii=True))) // 4)
+            if is_gemma4
+            else 0
+        )
         for attempt in range(max_attempts):
             try:
+                if is_gemma4:
+                    _pace_gemma_tpm(est_in_tokens)
                 completion = client.chat.completions.create(**kwargs)
                 msg = completion.choices[0].message
                 tool_calls_out: list[dict[str, Any]] = []
@@ -356,7 +396,13 @@ class LLMClient:
                         raise _TransientFallbackError(str(exc)) from exc
                     break
                 base = min(2 ** (attempt + 1), 16) if status_code == 429 else min(2 ** attempt, 12)
-                time.sleep(base + random.uniform(0.0, 1.5))
+                if status_code == 429:
+                    sched = (6.0, 12.0, 18.0, 22.0, 26.0)
+                    hint = _extract_retry_delay_secs(exc)
+                    delay = min(max(hint + 1.0, 6.0), 70.0) if hint is not None else sched[min(attempt, len(sched) - 1)]
+                else:
+                    delay = base
+                time.sleep(delay + random.uniform(0.0, 1.5))
         raise RuntimeError(f"OpenAI-compatible LLM call failed after retries: {last_err}") from last_err
 
     def _call_anthropic_with_retry(

@@ -57,6 +57,7 @@ class Settings:
     traces_dir: Path
     dataset_dir: Path = REPO_ROOT / "dataset"
     llm_fallback_models: tuple[str, ...] = ()
+    critic_max_rounds: int = 2
 
 
 def get_settings(offline: bool | None = None) -> Settings:
@@ -96,4 +97,5 @@ def get_settings(offline: bool | None = None) -> Settings:
         traces_dir=traces_dir,
         dataset_dir=resolve_dataset_dir(),
         llm_fallback_models=fallback_models,
+        critic_max_rounds=int(os.environ.get("MIZAN_CRITIC_MAX_ROUNDS", "2")),
     )
