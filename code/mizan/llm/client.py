@@ -25,7 +25,7 @@ T = TypeVar("T", bound=BaseModel)
 _LEDGER_LOCK = threading.Lock()
 _EXHAUSTED_LOCK = threading.Lock()
 _EXHAUSTED_MODELS: dict[str, float] = {}
-_EXHAUSTED_TTL_SECONDS = 1800.0
+_EXHAUSTED_TTL_SECONDS = 7200.0
 _GEMMA_TPM_LOCK = threading.Lock()
 _GEMMA_TPM_WINDOWS: dict[str, list[tuple[float, int]]] = {}
 _GEMMA_TPM_LIMIT = 12000

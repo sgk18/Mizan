@@ -774,11 +774,30 @@ class ToolRuntime:
 
     def _normalize_constraints_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
         cleaned = dict(raw)
-        # An LLM serializing full ConstraintSpec often emits [] instead of null for optional allowlists.
+        # An LLM serializing full ConstraintSpec often emits [] instead of null for optional allowlists,
+        # or null instead of {}/[] for optional dict/list fields.
         if cleaned.get("included_ads") == []:
             cleaned["included_ads"] = None
         if cleaned.get("included_scopes") == []:
             cleaned["included_scopes"] = None
+        for dict_k in ("custom_scope_caps", "custom_ad_caps", "ad_outcome_values"):
+            if dict_k in cleaned and cleaned[dict_k] is None:
+                cleaned[dict_k] = {}
+        for list_k in ("excluded_scopes", "excluded_ads", "indivisible_options"):
+            if list_k in cleaned and cleaned[list_k] is None:
+                cleaned[list_k] = []
+        dem = cleaned.get("demands")
+        if isinstance(dem, str):
+            try:
+                dem = json.loads(dem)
+            except json.JSONDecodeError:
+                pass
+        if isinstance(dem, list):
+            valid_flags = {"creative_brief", "proposed_test", "forecast", "clarifications"}
+            if all(isinstance(x, str) and x in valid_flags for x in dem):
+                cleaned["demands"] = {x: True for x in dem}
+        elif isinstance(dem, dict):
+            cleaned["demands"] = dem
         return cleaned
 
     def _run_allocator(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -833,6 +852,44 @@ class ToolRuntime:
             return None, "plan_draft must be a JSON object."
 
         payload = dict(raw_draft)
+        # Coerce mechanical wrapper quirks (dict-keyed comparisons, stringified JSON elements) without relaxing extra="forbid".
+        for list_field in ("creative_recommendations", "evidence_refs"):
+            if isinstance(payload.get(list_field), list):
+                coerced_list: list[Any] = []
+                for item in payload[list_field]:
+                    if isinstance(item, str):
+                        try:
+                            item = json.loads(item)
+                        except json.JSONDecodeError:
+                            pass
+                    coerced_list.append(item)
+                payload[list_field] = coerced_list
+        raw_comps = payload.get("comparisons")
+        if isinstance(raw_comps, (dict, list)):
+            items = [raw_comps] if isinstance(raw_comps, dict) else list(raw_comps)
+            flat_comps: list[Any] = []
+            for item in items:
+                if isinstance(item, str):
+                    try:
+                        item = json.loads(item)
+                    except json.JSONDecodeError:
+                        flat_comps.append(item)
+                        continue
+                if isinstance(item, dict) and "status" not in item and (("analyzed" in item) or ("proposed" in item)):
+                    for st in ("analyzed", "proposed"):
+                        sub = item.get(st)
+                        if sub is None:
+                            continue
+                        sub_list = sub if isinstance(sub, list) else [sub]
+                        for entry in sub_list:
+                            if isinstance(entry, dict):
+                                e_copy = dict(entry)
+                                e_copy.setdefault("status", st)
+                                flat_comps.append(e_copy)
+                else:
+                    flat_comps.append(item)
+            payload["comparisons"] = flat_comps
+
         default_spec = ConstraintSpec()
         try:
             if "constraints" not in payload:
