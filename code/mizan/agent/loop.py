@@ -333,6 +333,11 @@ def run_case(
 
     final_plan: Plan | None = None
     try:
+        if os.environ.get("MIZAN_FORCE_DEGRADED", "0").strip() in ("1", "true", "yes"):
+            raise RuntimeError(
+                "Forced degraded mode (MIZAN_FORCE_DEGRADED=1): LLM planning skipped because the free-tier "
+                "quota/time budget ran out; deterministic solver output only."
+            )
         planner_sys = load_planner_prompt()
         initial_user = build_planner_initial_message(snap)
         initial_seen: set[tuple[str, str]] = set()
