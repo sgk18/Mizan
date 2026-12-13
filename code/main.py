@@ -176,7 +176,7 @@ async def _run_batch(
     batch_started_iso: str,
     results_out: dict[str, OutputRow] | None = None,
     on_checkpoint: Callable[[], None] | None = None,
-    checkpoint_interval: int = 10,
+    checkpoint_interval: int = 5,
 ) -> dict[str, OutputRow]:
     sem = asyncio.Semaphore(max(1, workers))
     client = LLMClient(settings)

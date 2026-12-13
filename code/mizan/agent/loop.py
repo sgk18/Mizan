@@ -185,6 +185,7 @@ def _run_planner_turns(
     initial_seen_calls: set[tuple[str, str]] | None = None,
 ) -> Plan | None:
     seen_calls: set[tuple[str, str]] = set(initial_seen_calls or ())
+    creative_window_counts: dict[tuple[str, Any, Any], int] = {}
     for turn_idx in range(1, max_turns + 1):
         _check_token_budget(trace, settings.max_case_tokens)
         resp = client.chat(
@@ -225,14 +226,19 @@ def _run_planner_turns(
                 fn_name = str(fn.get("name") or "")
                 fn_args = fn.get("arguments", "{}")
                 try:
-                    canon_args = json.dumps(
-                        json.loads(fn_args) if isinstance(fn_args, str) else fn_args,
-                        sort_keys=True,
-                        ensure_ascii=True,
-                    )
+                    parsed_args = json.loads(fn_args) if isinstance(fn_args, str) else fn_args
+                    canon_args = json.dumps(parsed_args, sort_keys=True, ensure_ascii=True)
                 except Exception:
+                    parsed_args = {}
                     canon_args = str(fn_args)
                 call_key = (fn_name, canon_args)
+                creative_key = None
+                if fn_name == "inspect_creative" and isinstance(parsed_args, dict):
+                    creative_key = (
+                        str(parsed_args.get("ad_id") or ""),
+                        parsed_args.get("start_ms"),
+                        parsed_args.get("end_ms"),
+                    )
                 if fn_name not in ("submit_plan", "check_plan") and call_key in seen_calls:
                     tool_result = {
                         "note": (
@@ -240,10 +246,19 @@ def _run_planner_turns(
                             "Do NOT call it again; proceed directly to the next step (e.g., submit_plan)."
                         )
                     }
+                elif creative_key is not None and creative_window_counts.get(creative_key, 0) >= 2:
+                    tool_result = {
+                        "note": (
+                            f"ALREADY_INSPECTED: creative {creative_key[0]} window already inspected twice. "
+                            "Do NOT re-inspect; use those observations and call run_allocator or submit_plan now."
+                        )
+                    }
                 else:
                     tool_result = runtime.execute(fn_name, fn_args)
                     if "error" not in tool_result:
                         seen_calls.add(call_key)
+                        if creative_key is not None:
+                            creative_window_counts[creative_key] = creative_window_counts.get(creative_key, 0) + 1
                 trace.steps.append(
                     {
                         "turn": turn_idx,
