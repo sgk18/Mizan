@@ -158,7 +158,7 @@ class LLMClient:
                 candidate_models.append(fb)
 
         def _cache_file_for(m_name: str) -> tuple[str, Path]:
-            payload = {
+            payload: dict[str, Any] = {
                 "provider": self.settings.llm_provider,
                 "base_url": self.settings.llm_base_url,
                 "model": m_name,
@@ -169,6 +169,8 @@ class LLMClient:
                 "temperature": temp,
                 "max_tokens": capped_tokens,
             }
+            if "gemma-4" in m_name.lower():
+                payload["reasoning_effort"] = "minimal"
             ck = _canonical_hash(payload)
             return ck, self.llm_cache_dir / f"{ck}.json"
 
@@ -249,7 +251,10 @@ class LLMClient:
             raise RuntimeError(f"All candidate models exhausted daily quota: {last_err}") from last_err
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        if use_cache:
+        _txt = str(resp_data.get("content", "") or "")
+        _tcs = resp_data.get("tool_calls") or []
+        _cacheable = bool(_tcs) or (bool(_txt.strip()) and not ("<thought>" in _txt and "</thought>" not in _txt))
+        if use_cache and _cacheable:
             _, cache_file = _cache_file_for(serving_model)
             cache_file.write_text(
                 json.dumps(resp_data, ensure_ascii=True),
@@ -301,6 +306,8 @@ class LLMClient:
             kwargs["tool_choice"] = tool_choice
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if "gemma-4" in model.lower():
+            kwargs["reasoning_effort"] = "minimal"
 
         last_err: Exception | None = None
         max_attempts = 6
